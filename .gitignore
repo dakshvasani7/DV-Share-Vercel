@@ -3,6 +3,7 @@ __pycache__/
 received/*
 !received/.gitkeep
 node_modules/
+dist/
 .vercel/
 .env
 .env.*
