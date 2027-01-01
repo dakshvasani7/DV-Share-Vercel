@@ -4,6 +4,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, unquote, quote
 import argparse, json, os, secrets, socket, threading, time, mimetypes
 import subprocess, sys
+import webbrowser
 from pathlib import Path
 try:
     import qrcode
@@ -19,6 +20,7 @@ HOST_PIN = ""
 APPROVAL = True
 DEVICES = {}
 CLIP = {"text": "", "by": "", "at": 0}
+FILE_SHARES = {}
 SETTINGS = {"allowFiles": True, "allowText": True, "allowClipboard": True}
 
 def local_ip():
@@ -54,10 +56,12 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 devices=[{"id":k,"name":v["name"],"status":v["status"],"seen":int(time.time()-v["seen"])} for k,v in DEVICES.items() if v.get("status")=="approved"]
                 pending=[{"id":k,"name":v["name"],"time":int(time.time()-v["created"])} for k,v in DEVICES.items() if v.get("status")=="pending"]
-                clip=dict(CLIP)
+                clip=dict(CLIP) if CLIP.get('by')!=token and CLIP.get('to','*') in ('*',token) else None
             files=[]
             for f in STORE.rglob('*'):
-                if f.is_file(): files.append({"name":str(f.relative_to(STORE)),"size":f.stat().st_size,"modified":int(f.stat().st_mtime)})
+                if f.is_file() and not f.name.endswith('.part'):
+                    rel=str(f.relative_to(STORE)); share=FILE_SHARES.get(rel)
+                    if d.get('host') or (share and (share['from']==token or share['to'] in ('*',token))): files.append({"name":rel,"size":f.stat().st_size,"modified":int(f.stat().st_mtime),"from":share.get('fromName','') if share else '',"to":share.get('toName','Everyone') if share else ''})
             self.send_json({"devices":devices,"pending":pending if d.get("host") else [],"files":sorted(files,key=lambda x:x['modified'],reverse=True),"clipboard":clip if clip.get('by')!=token else None,"settings":SETTINGS,"host":bool(d.get('host'))}); return
         if path=='/api/qr.svg':
             if qrcode is None: self.send_error(503,'Install requirements.txt to enable QR codes'); return
@@ -67,14 +71,16 @@ class Handler(BaseHTTPRequestHandler):
             if not d: self.send_json({"error":"Join this room first"},401); return
             rel=unquote(path[len('/api/download/'):]); f=(STORE/rel).resolve()
             if not f.is_relative_to(STORE.resolve()) or not f.is_file(): self.send_error(404); return
+            share=FILE_SHARES.get(str(f.relative_to(STORE)))
+            if not d.get('host') and (not share or (share['from']!=token and share['to'] not in ('*',token))): self.send_error(403,'This file was shared with another device'); return
             size=f.stat().st_size; mime=mimetypes.guess_type(f.name)[0] or 'application/octet-stream'; self.send_response(200); self.send_header('Content-Type',mime); self.send_header('Content-Length',str(size)); self.send_header('Content-Disposition',"attachment; filename*=UTF-8''"+quote(f.name)); self.end_headers()
             with f.open('rb') as src:
                 while chunk:=src.read(1024*1024): self.wfile.write(chunk)
             return
         if path=='/':
-            self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.end_headers(); self.wfile.write((ROOT/'local/index.html').read_bytes()); return
+            self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.end_headers(); self.wfile.write((ROOT/'index.html').read_bytes()); return
         if path=='/style.css':
-            b=(ROOT/'local/style.css').read_bytes(); self.send_response(200); self.send_header('Content-Type','text/css; charset=utf-8'); self.send_header('Content-Length',str(len(b))); self.end_headers(); self.wfile.write(b); return
+            b=(ROOT/'style.css').read_bytes(); self.send_response(200); self.send_header('Content-Type','text/css; charset=utf-8'); self.send_header('Content-Length',str(len(b))); self.end_headers(); self.wfile.write(b); return
         self.send_error(404)
     def do_POST(self):
         global CLIP, SETTINGS, HOST_PIN, APPROVAL
@@ -113,11 +119,16 @@ class Handler(BaseHTTPRequestHandler):
         if path=='/api/clipboard':
             if not SETTINGS['allowClipboard']: self.send_json({"error":"Clipboard sharing is disabled by host."},403); return
             data=self.body_json(); text=str(data.get('text',''))[:500000]
-            with LOCK: CLIP={"text":text,"by":token,"at":int(time.time())}
+            target=str(data.get('to','*')); target_device=DEVICES.get(target) if target!='*' else None
+            if target!='*' and (not target_device or target_device.get('status')!='approved'): self.send_json({"error":"Choose a connected device."},400); return
+            with LOCK: CLIP={"text":text,"by":token,"byName":d['name'],"to":target,"at":int(time.time())}
             self.send_json({"ok":True}); return
         if path=='/api/upload':
             if not SETTINGS['allowFiles']: self.send_json({"error":"File sharing is disabled by host."},403); return
             rel=unquote(self.headers.get('X-File-Path','file')); rel=rel.replace('\\','/').strip('/')
+            recipient=self.headers.get('X-Recipient-Token','*')
+            recipient_device=DEVICES.get(recipient) if recipient!='*' else None
+            if recipient!='*' and (not recipient_device or recipient_device.get('status')!='approved'): self.send_json({"error":"Choose a connected device."},400); return
             safe=Path(*[p for p in rel.split('/') if p not in ('','.','..')]); dest=(STORE/safe).resolve()
             if not dest.is_relative_to(STORE.resolve()): self.send_json({"error":"Invalid path"},400); return
             dest.parent.mkdir(parents=True,exist_ok=True); n=int(self.headers.get('Content-Length',0))
@@ -134,7 +145,8 @@ class Handler(BaseHTTPRequestHandler):
                 tmp.rename(dest)
             except Exception:
                 tmp.unlink(missing_ok=True); self.send_json({"error":"Upload interrupted"},400); return
-            self.send_json({"ok":True,"name":str(dest.relative_to(STORE))}); return
+            relname=str(dest.relative_to(STORE)); FILE_SHARES[relname]={"from":token,"fromName":d['name'],"to":recipient,"toName":recipient_device['name'] if recipient_device else 'Everyone'}
+            self.send_json({"ok":True,"name":relname}); return
         self.send_error(404)
 
 def main():
@@ -142,6 +154,7 @@ def main():
     ap=argparse.ArgumentParser(description='Share files and text over your local Wi-Fi'); ap.add_argument('--port',type=int,default=8765); ap.add_argument('--pin',default='',help='Optional room PIN'); ap.add_argument('--no-approval',action='store_true',help='Let devices join without host approval'); args=ap.parse_args(); HOST_PIN=args.pin; APPROVAL=not args.no_approval
     httpd=ThreadingHTTPServer(('0.0.0.0',args.port),Handler); ip=local_ip()
     print('\n  Lantern Share is ready\n  Open on this computer: http://localhost:%d\n  Open on Wi-Fi devices: http://%s:%d\n  Files are saved in: %s\n  Press Ctrl+C to stop.\n'%(args.port,ip,args.port,STORE))
+    threading.Timer(0.7, lambda: webbrowser.open('http://localhost:%d'%args.port)).start()
     try: httpd.serve_forever()
     except KeyboardInterrupt: print('\nLantern Share stopped.')
 if __name__=='__main__': main()
