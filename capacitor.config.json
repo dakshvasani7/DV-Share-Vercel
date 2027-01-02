@@ -1,0 +1,12 @@
+{
+  "appId": "com.dropbeam.app",
+  "appName": "DropBeam",
+  "webDir": "public",
+  "server": {
+    "androidScheme": "https",
+    "hostname": "localhost"
+  },
+  "android": {
+    "allowMixedContent": false
+  }
+}

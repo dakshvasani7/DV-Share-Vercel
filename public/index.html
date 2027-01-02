@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#070812">
+<meta name="description" content="DropBeam — beam files between your PC and phone instantly. No cables, no accounts. Just a QR code and a PIN.">
+<title>DropBeam — Beam files anywhere</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;600;700;800&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/css/styles.css">
+</head>
+<body>
+<div class="blob b1" aria-hidden="true"></div>
+<div class="blob b2" aria-hidden="true"></div>
+<div class="blob b3" aria-hidden="true"></div>
+
+<header class="nav">
+  <a class="brand" href="/">
+    <span class="logo">⚡</span>
+    <span>Drop<b>Beam</b></span>
+  </a>
+  <div class="nav-right">
+    <span class="status-dot" id="serverDot" title="Checking server…"><i></i><em id="serverText">…</em></span>
+    <button class="btn ghost sm" id="installBtn" hidden>Get the app</button>
+  </div>
+</header>
+
+<main>
+  <section class="hero">
+    <p class="eyebrow">PC ↔ PHONE · PHONE ↔ PHONE · PC ↔ PC</p>
+    <h1>Files that <span class="grad">fly.</span></h1>
+    <p class="sub">Drop anything on one device, beam it to another with a QR scan and a 4-digit PIN. No cables, no accounts, no cloud uploads — files travel directly between your devices.</p>
+    <div class="chips">
+      <span>⚡ Instant pairing</span><span>🔒 PIN-protected</span><span>🚀 No size middleman</span><span>📱 App + web</span>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="tabs" role="tablist">
+      <button class="tab active" id="tabSend" role="tab">📤 Send</button>
+      <button class="tab" id="tabReceive" role="tab">📥 Receive</button>
+    </div>
+
+    <!-- SEND -->
+    <div id="viewSend">
+      <label class="field"><span>This device</span>
+        <input id="senderName" maxlength="40" placeholder="My PC">
+      </label>
+
+      <div class="dropzone" id="dropzone" tabindex="0">
+        <div class="dz-icon">☁️⬆</div>
+        <p><strong>Drop files here</strong> or <span class="linklike">browse</span></p>
+        <small>Photos, videos, zips, docs — as many as you like. Paste files with Ctrl+V too.</small>
+        <input type="file" id="fileInput" multiple hidden>
+      </div>
+
+      <div class="textbeam">
+        <input id="textInput" placeholder="…or beam a link / snippet of text" maxlength="4000">
+        <button class="btn secondary" id="addTextBtn" type="button">+ Add text</button>
+      </div>
+
+      <ul class="filelist" id="sendList"></ul>
+      <div class="totalrow" id="sendTotal" hidden><span id="sendCount"></span><strong id="sendSize"></strong></div>
+
+      <div class="pinrow">
+        <div>
+          <label class="flabel">Set a 4-digit PIN</label>
+          <small class="hint">Your receiver needs this + the code to connect.</small>
+        </div>
+        <div class="pinboxes" id="pinBoxes">
+          <input inputmode="numeric" maxlength="1" aria-label="PIN digit 1"><input inputmode="numeric" maxlength="1" aria-label="PIN digit 2"><input inputmode="numeric" maxlength="1" aria-label="PIN digit 3"><input inputmode="numeric" maxlength="1" aria-label="PIN digit 4">
+          <button class="iconbtn" id="genPinBtn" type="button" title="Generate a random PIN">🎲</button>
+        </div>
+      </div>
+
+      <button class="btn primary big" id="createBtn">⚡ Create beam</button>
+      <p class="err" id="sendError" hidden></p>
+
+      <div id="sendRoom" hidden>
+        <div class="roomgrid">
+          <div class="qrwrap">
+            <div id="qrBox" aria-label="QR code to join this beam"></div>
+            <small>Scan with the other device's camera<br>or open on any browser</small>
+          </div>
+          <div class="roominfo">
+            <label class="flabel">Beam code</label>
+            <div class="bigcode"><span id="roomCode">—</span><button class="btn mini" id="copyCodeBtn" type="button">Copy</button></div>
+            <label class="flabel">PIN <small class="hint">(share this separately)</small></label>
+            <div class="bigcode pin"><span id="roomPin">—</span></div>
+            <button class="btn secondary" id="copyLinkBtn" type="button">🔗 Copy invite link</button>
+            <p class="statuspill" id="sendStatus">⏳ Waiting for the other device…</p>
+            <p class="hint">Keep this tab open until the transfer finishes. The beam expires in 1 hour.</p>
+          </div>
+        </div>
+        <div id="sendProgress" hidden>
+          <div class="bar bigbar"><i id="sendBarFill"></i></div>
+          <div class="speedrow"><span id="sendPct">0%</span><span id="sendSpeed"></span></div>
+          <ul class="filelist progresslist" id="sendProgressList"></ul>
+        </div>
+        <div class="rowbtns">
+          <button class="btn secondary" id="sendAnotherBtn" type="button" hidden>⚡ Beam more</button>
+          <button class="btn danger-ghost" id="closeBeamBtn" type="button">Close beam</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- RECEIVE -->
+    <div id="viewReceive" hidden>
+      <label class="field"><span>This device</span>
+        <input id="receiverName" maxlength="40" placeholder="My phone">
+      </label>
+
+      <div class="joinways">
+        <button class="btn primary big" id="scanBtn" type="button">📷 Scan QR code</button>
+        <div class="or"><span>or enter the code</span></div>
+        <div class="coderow">
+          <input id="joinCode" maxlength="6" placeholder="ABC123" autocomplete="off" autocapitalize="characters" spellcheck="false">
+          <button class="btn secondary" id="joinBtn" type="button">Continue →</button>
+        </div>
+        <p class="err" id="recvError" hidden></p>
+      </div>
+
+      <div id="receiveArea" hidden>
+        <p class="statuspill" id="recvStatus">Connecting…</p>
+        <div id="recvProgress" hidden>
+          <div class="bar bigbar"><i id="recvBarFill"></i></div>
+          <div class="speedrow"><span id="recvPct">0%</span><span id="recvSpeed"></span></div>
+          <ul class="filelist progresslist" id="recvList"></ul>
+        </div>
+        <div id="doneWrap" hidden>
+          <div class="donerow"><h3>Received 🎉</h3><button class="btn secondary sm" id="downloadAllBtn" type="button">Download all</button></div>
+          <ul class="filelist" id="doneList"></ul>
+        </div>
+        <div class="rowbtns"><button class="btn danger-ghost" id="cancelRecvBtn" type="button">Cancel</button></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card history" id="historyCard" hidden>
+    <div class="donerow"><h3>Recent beams <small class="hint">(this device only)</small></h3><button class="btn mini ghostbtn" id="clearHistoryBtn" type="button">Clear</button></div>
+    <ul class="filelist" id="historyList"></ul>
+  </section>
+
+  <p class="fineprint">Files travel directly device-to-device over an encrypted WebRTC connection — the server only relays the handshake and never sees your files or your PIN. Works best on the same Wi-Fi or a phone hotspot when a strict network blocks direct connections.</p>
+</main>
+
+<!-- PIN PAD -->
+<div class="modal" id="pinModal" hidden>
+  <div class="modalcard">
+    <h3>Enter the PIN</h3>
+    <p class="hint" id="pinModalHint">For beam <b id="pinModalCode">—</b></p>
+    <div class="pindots" id="pinDots"><i></i><i></i><i></i><i></i></div>
+    <div class="keypad" id="keypad"></div>
+    <p class="err" id="pinError" hidden></p>
+    <button class="btn ghost" id="pinCancelBtn" type="button">Cancel</button>
+  </div>
+</div>
+
+<!-- QR SCANNER -->
+<div class="modal" id="scanModal" hidden>
+  <div class="modalcard">
+    <h3>Scan the beam QR</h3>
+    <div class="scanframe"><video id="scanVideo" playsinline muted></video><div class="scancorner"></div></div>
+    <p class="hint" id="scanHint">Point the camera at the sender's QR code.</p>
+    <button class="btn ghost" id="scanCancelBtn" type="button">Cancel</button>
+  </div>
+</div>
+
+<div class="toasts" id="toasts"></div>
+<script src="/config.js"></script>
+<script src="/vendor/qrcode.js"></script>
+<script src="/vendor/jsQR.js"></script>
+<script type="module" src="/js/app.js"></script>
+</body>
+</html>
