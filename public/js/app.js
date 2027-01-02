@@ -26,7 +26,26 @@ for (const el of [els.senderName, els.receiverName]) {
 }
 const siteBase = () => (window.DROPBEAM_CONFIG?.SITE_URL || '').replace(/\/$/, '')
   || (/^https?:$/.test(location.protocol) ? location.origin : '');
-const inviteLink = (code) => `${siteBase()}/#join=${code}`;
+let senderTransportKind = 'api';
+let linkTransport = null;
+const inviteLink = (code) => `${siteBase()}/#join=${code}${senderTransportKind === 'mqtt' ? '&transport=mqtt' : ''}`;
+
+// Transport auto-pick: forced (?transport= / localStorage) wins; then health decides —
+// Redis-backed API is best, localhost/LAN self-hosted API works offline, but a public
+// deployment with in-memory signaling (Vercel default) can split across instances,
+// so there we use the encrypted MQTT relay (zero shared state) instead.
+const healthPromise = health();
+async function pickTransportKind() {
+  const forced = new URLSearchParams(location.search).get('transport') || localStorage.getItem('dropbeam:transport');
+  if (forced === 'mqtt' || forced === 'api') return forced;
+  if (linkTransport) return linkTransport;
+  const h = await healthPromise;
+  if (!h?.ok) return 'mqtt';
+  if (h.store === 'upstash') return 'api';
+  const host = location.hostname;
+  const isLocal = host === 'localhost' || host === '::1' || host.startsWith('127.') || host.endsWith('.local') || /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host);
+  return isLocal ? 'api' : 'mqtt';
+}
 
 function toast(msg, kind = '') {
   const t = document.createElement('div');
@@ -205,11 +224,13 @@ els.createBtn.onclick = async () => {
   const code = randomCode();
   els.createBtn.disabled = true;
   try {
+    senderTransportKind = await pickTransportKind();
     sender = new Sender({
-      code, pin, name: els.senderName.value.trim() || defaultName,
+      code, pin, name: els.senderName.value.trim() || defaultName, transportKind: senderTransportKind,
       files: queue.map((f) => ({ id: f.id, name: f.name, size: f.size, type: f.type, text: f.text, blob: f.blob })),
       cb: {
         onRoom(c) {
+          senderTransportKind = sender?.transportKind || senderTransportKind; // reflect any fallback
           els.sendRoom.hidden = false;
           els.joinRequestCard.hidden = true;
           els.sendProgress.hidden = true;
@@ -236,6 +257,8 @@ els.createBtn.onclick = async () => {
           pendingRequestId = null;
           if (els.sendProgress.hidden) setSendStatus('⏳ Waiting for the other device to scan & enter the PIN…');
         },
+        onRetry(text) { setSendStatus(`🔁 ${text}`); },
+        onStatus(text) { setSendStatus(text); },
         onPeerJoined(name) { setSendStatus(`📲 ${name || 'Receiver'} accepted — connecting…`); },
         onConnected(name) { setSendStatus(`✅ Connected to ${name || 'receiver'} — beaming now…`, true); els.sendProgress.hidden = false; },
         onProgress(p) { sendTracker.update(p); },
@@ -343,9 +366,12 @@ async function joinBeam(code) {
   recvTracker.reset();
   setRecvStatus('Connecting to sender…');
   receiver?.close();
+  const transportKind = await pickTransportKind();
+  linkTransport = null;
   receiver = new Receiver({
-    code, pin, name: els.receiverName.value.trim() || defaultName,
+    code, pin, name: els.receiverName.value.trim() || defaultName, transportKind,
     cb: {
+      onStatus(text) { setRecvStatus(text); },
       onRequested(host) {
         els.recvProgress.hidden = true;
         setRecvStatus(`⏳ Request sent — waiting for ${host || 'the sender'} to accept…`);
@@ -461,6 +487,8 @@ $('scanCancelBtn').onclick = stopScan;
 
 // ---------- invite link / share target ----------
 function checkJoinLink() {
+  const tm = (location.hash + location.search).match(/transport=(mqtt|api)/i);
+  if (tm) linkTransport = tm[1].toLowerCase();
   const m = location.hash.match(/join=([A-Z0-9]{6})/i) || location.search.match(/join=([A-Z0-9]{6})/i);
   const shareUrl = new URLSearchParams(location.search).get('url');
   if (m) {
@@ -477,7 +505,7 @@ function checkJoinLink() {
 checkJoinLink();
 
 // ---------- server health + install + SW ----------
-health().then((h) => {
+healthPromise.then((h) => {
   if (h.ok) { els.serverDot.classList.add('on'); els.serverText.textContent = `Online · ${h.store === 'upstash' ? 'Redis' : 'memory'} signaling`; }
   else els.serverText.textContent = 'Server unreachable';
 });

@@ -37,11 +37,18 @@ the camera; just type the 6-char code + PIN instead, everything else works).
    `/api` signaling functions. *(CLI alternative: `npm i -g vercel && vercel --prod`)*
 3. Your site is live at `https://dropbeam-xxxx.vercel.app`. Bookmark it / **Get the app** to install the PWA.
 
-**Signaling storage:** by default rooms live in server memory (fine for personal use — beams last ~1 hour).
-For rock-solid rooms across Vercel's scaled instances, add a free Redis store once:
+**Signaling storage:** the app auto-picks its handshake transport (see *How a beam works*).
+On a public deployment with default (in-memory) storage it uses the encrypted MQTT relay,
+so it just works with zero config. For the private server-relay path, add a free Redis store once:
 Vercel dashboard → your project → **Storage → Create → Redis (Upstash)** → it injects
 `KV_REST_API_URL` / `KV_REST_API_TOKEN`, which the app picks up automatically
 (`UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` also work). Check `/api/health` → `"store": "upstash"`.
+
+**TURN (for strict NAT / mobile-data pairs):** built-in STUN + a best-effort public TURN are included,
+and if the direct route fails the sender automatically retries via relay-only TURN.
+For a reliable TURN of your own, set on Vercel (Settings → Environment Variables):
+`TURN_URLS=turn:turn.example.com:3478,turns:turn.example.com:443` (+ `TURN_USERNAME`, `TURN_CREDENTIAL`),
+or via Metered.ca: `METERED_DOMAIN=your-subdomain` + `METERED_API_KEY=…` (ephemeral credentials are fetched server-side).
 
 ## Get the APK (Android)
 
@@ -86,6 +93,19 @@ Sender (PC/phone)                Server (Vercel /api)              Receiver (pho
 - Each side gets an unguessable room token after PIN verification — only they can poll the room.
 - Rooms auto-expire after 1 hour; join requests expire after 2 minutes. 10 wrong PINs locks the beam.
 - Until the sender Accepts, a receiver is "pending": it can only poll for the decision — no signaling, no files.
+
+**🔐 Security (defense in depth):**
+1. **Files** travel over the WebRTC DataChannel — DTLS-encrypted, device-to-device. No server ever touches them.
+2. **Signaling payloads** (offer/answer/ICE, and in MQTT mode also join requests/decisions) are **AES-GCM encrypted**
+   with a PBKDF2 key derived from the room code + PIN — wrong PIN = undecryptable garbage, silently dropped.
+   (Non-secure LAN contexts use an authenticated XOR-stream fallback derived from the same secret.)
+3. **Sender permission**: even with the right PIN, nothing connects until the sender taps Accept.
+
+**Connection strategy (why it connects now):** transport auto-pick — Redis-backed API if configured;
+local/LAN self-hosted API when served from localhost/private IPs (works offline on your Wi-Fi);
+otherwise the encrypted MQTT relay (no shared server state, so Vercel's scaled instances can't split the room).
+ICE gathers STUN + TURN candidates; if the direct route fails within ~20s, the sender automatically
+re-offers relay-only via TURN. A screen Wake Lock keeps phones awake during transfers.
 - Files are held in receiver RAM while assembling (fine for typical photos/videos/docs;
   very large multi-GB files are better on PC browsers).
 
