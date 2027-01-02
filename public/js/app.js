@@ -8,6 +8,8 @@ const els = {
   qrBox: $('qrBox'), roomCode: $('roomCode'), roomPin: $('roomPin'), sendStatus: $('sendStatus'),
   sendProgress: $('sendProgress'), sendBarFill: $('sendBarFill'), sendPct: $('sendPct'), sendSpeed: $('sendSpeed'),
   sendProgressList: $('sendProgressList'), sendAnotherBtn: $('sendAnotherBtn'),
+  joinRequestCard: $('joinRequestCard'), joinReqName: $('joinReqName'), joinReqAvatar: $('joinReqAvatar'),
+  acceptJoinBtn: $('acceptJoinBtn'), rejectJoinBtn: $('rejectJoinBtn'), notifyBtn: $('notifyBtn'),
   joinCode: $('joinCode'), recvError: $('recvError'), receiveArea: $('receiveArea'), recvStatus: $('recvStatus'),
   recvProgress: $('recvProgress'), recvBarFill: $('recvBarFill'), recvPct: $('recvPct'), recvSpeed: $('recvSpeed'),
   recvList: $('recvList'), doneWrap: $('doneWrap'), doneList: $('doneList'),
@@ -168,13 +170,29 @@ renderHistory();
 
 // ---------- SEND flow ----------
 let sender = null;
-function drawQr(text) {
+// QR libraries (~280 KB combined) load only when actually needed — fast first paint.
+const vendorCache = {};
+function loadVendor(src, globalName) {
+  if (window[globalName]) return Promise.resolve();
+  vendorCache[src] ||= new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src; s.onload = resolve; s.onerror = reject;
+    document.head.appendChild(s);
+  });
+  return vendorCache[src];
+}
+async function drawQr(text) {
   els.qrBox.innerHTML = '';
   try {
+    await loadVendor('/vendor/qrcode.js', 'qrcode');
     const qr = window.qrcode(0, 'M');
     qr.addData(text); qr.make();
     els.qrBox.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 8, scalable: true });
-  } catch { els.qrBox.textContent = text; }
+  } catch {
+    const d = document.createElement('div');
+    d.className = 'qr-fallback'; d.textContent = text;
+    els.qrBox.appendChild(d);
+  }
 }
 function setSendStatus(text, ok = false) { els.sendStatus.textContent = text; els.sendStatus.classList.toggle('ok', ok); }
 
@@ -193,13 +211,32 @@ els.createBtn.onclick = async () => {
       cb: {
         onRoom(c) {
           els.sendRoom.hidden = false;
+          els.joinRequestCard.hidden = true;
+          els.sendProgress.hidden = true;
           els.roomCode.textContent = c; els.roomPin.textContent = pin;
           drawQr(inviteLink(c));
           sendTracker.reset();
           setSendStatus('⏳ Waiting for the other device to scan & enter the PIN…');
           els.sendRoom.scrollIntoView({ behavior: 'smooth', block: 'center' });
         },
-        onPeerJoined(name) { setSendStatus(`📲 ${name || 'Receiver'} is connecting…`); },
+        onJoinRequest({ name, requestId }) {
+          pendingRequestId = requestId;
+          els.joinReqName.textContent = name;
+          els.joinReqAvatar.textContent = (name.trim()[0] || '?').toUpperCase();
+          els.joinRequestCard.hidden = false;
+          els.acceptJoinBtn.disabled = els.rejectJoinBtn.disabled = false;
+          setSendStatus(`📲 ${name} wants to join — accept to start beaming`);
+          toast(`${name} wants to join your beam`);
+          if (Notification.permission === 'granted') {
+            try { new Notification('DropBeam — join request', { body: `${name} wants to join your beam. Tap Accept in DropBeam.` }); } catch {}
+          }
+        },
+        onJoinGone() {
+          els.joinRequestCard.hidden = true;
+          pendingRequestId = null;
+          if (els.sendProgress.hidden) setSendStatus('⏳ Waiting for the other device to scan & enter the PIN…');
+        },
+        onPeerJoined(name) { setSendStatus(`📲 ${name || 'Receiver'} accepted — connecting…`); },
         onConnected(name) { setSendStatus(`✅ Connected to ${name || 'receiver'} — beaming now…`, true); els.sendProgress.hidden = false; },
         onProgress(p) { sendTracker.update(p); },
         onDone() {
@@ -221,6 +258,34 @@ els.createBtn.onclick = async () => {
 };
 function showSendError(m) { els.sendError.textContent = m; els.sendError.hidden = false; }
 
+let pendingRequestId = null;
+els.acceptJoinBtn.onclick = async () => {
+  if (!sender || !pendingRequestId) return;
+  els.acceptJoinBtn.disabled = els.rejectJoinBtn.disabled = true;
+  try {
+    await sender.respond(pendingRequestId, true);
+    els.joinRequestCard.hidden = true;
+    toast('Accepted — connecting…', 'good');
+  } catch (e) { toast(e.message, 'bad'); els.acceptJoinBtn.disabled = els.rejectJoinBtn.disabled = false; }
+  pendingRequestId = null;
+};
+els.rejectJoinBtn.onclick = async () => {
+  if (!sender || !pendingRequestId) return;
+  els.acceptJoinBtn.disabled = els.rejectJoinBtn.disabled = true;
+  try { await sender.respond(pendingRequestId, false); } catch {}
+  els.joinRequestCard.hidden = true;
+  pendingRequestId = null;
+  setSendStatus('⏳ Waiting for the other device to scan & enter the PIN…');
+  toast('Join request rejected');
+};
+if ('Notification' in window && Notification.permission === 'default') {
+  els.notifyBtn.hidden = false;
+  els.notifyBtn.onclick = async () => {
+    const p = await Notification.requestPermission();
+    els.notifyBtn.hidden = p !== 'default';
+    toast(p === 'granted' ? 'You’ll get notified of join requests 🔔' : 'Notifications not granted — keep this tab visible');
+  };
+}
 $('copyCodeBtn').onclick = () => navigator.clipboard?.writeText(els.roomCode.textContent).then(() => toast('Code copied'));
 $('copyLinkBtn').onclick = () => navigator.clipboard?.writeText(inviteLink(els.roomCode.textContent)).then(() => toast('Invite link copied'));
 $('closeBeamBtn').onclick = () => { sender?.close(); sender = null; els.sendRoom.hidden = true; els.createBtn.disabled = false; els.sendAnotherBtn.hidden = true; setSendStatus(''); };
@@ -274,15 +339,28 @@ async function joinBeam(code) {
   if (!pin) return;
   els.receiveArea.hidden = false;
   els.doneWrap.hidden = true; els.doneList.innerHTML = ''; receivedFiles.length = 0;
-  els.recvProgress.hidden = false;
+  els.recvProgress.hidden = true; // shown once the sender accepts
   recvTracker.reset();
   setRecvStatus('Connecting to sender…');
   receiver?.close();
   receiver = new Receiver({
     code, pin, name: els.receiverName.value.trim() || defaultName,
     cb: {
-      onJoined(host) { setRecvStatus(`Found ${host || 'sender'} — waiting for them to accept…`); },
-      onConnected(host) { setRecvStatus(`✅ Connected to ${host || 'sender'} — receiving…`, true); },
+      onRequested(host) {
+        els.recvProgress.hidden = true;
+        setRecvStatus(`⏳ Request sent — waiting for ${host || 'the sender'} to accept…`);
+      },
+      onAccepted(host) {
+        els.recvProgress.hidden = false;
+        setRecvStatus(`✅ ${host || 'Sender'} accepted your request — connecting…`, true);
+        toast(`${host || 'Sender'} accepted 🎉`);
+      },
+      onRejected() {
+        els.recvProgress.hidden = true;
+        setRecvStatus('🚫 The sender rejected your request');
+        showRecvError('The sender rejected your join request. Ask them to accept it, then tap Continue to try again.');
+      },
+      onConnected(host) { els.recvProgress.hidden = false; setRecvStatus(`✅ Connected to ${host || 'sender'} — receiving…`, true); },
       onProgress(p) { recvTracker.update(p); },
       async onFile(f) {
         receivedFiles.push(f);
@@ -347,7 +425,8 @@ async function stopScan() {
 }
 $('scanBtn').onclick = async () => {
   if (!window.isSecureContext) { showRecvError('QR scanning needs a secure page (https or localhost). Enter the code manually below.'); return; }
-  if (!window.jsQR) { showRecvError('QR scanner library unavailable — enter the code manually.'); return; }
+  try { await loadVendor('/vendor/jsQR.js', 'jsQR'); }
+  catch { showRecvError('QR scanner library unavailable — enter the code manually.'); return; }
   els.scanModal.hidden = false;
   els.scanHint.textContent = 'Starting camera…';
   try {
@@ -413,3 +492,8 @@ $('installBtn').onclick = async () => {
 if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
 }
+// Debug/support hook: inspect live sessions from devtools, e.g. DropBeamDebug.sender.pc.iceConnectionState
+window.DropBeamDebug = {
+  get sender() { return sender; },
+  get receiver() { return receiver; },
+};

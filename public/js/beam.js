@@ -47,16 +47,17 @@ const ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:stun.nextcloud.com:3478' },
 ];
-const CHUNK = 32 * 1024;
-const HIGH_WATER = 4 * 1024 * 1024;
+const CHUNK = 64 * 1024;
+const HIGH_WATER = 8 * 1024 * 1024;
 
 class Session {
   constructor({ code, name, cb = {} }) {
     this.code = code; this.name = name; this.cb = cb;
     this.token = null; this.pc = null; this.dc = null;
     this.since = 0; this.polling = false; this.stopped = false;
-    this.peerName = null; this.connectTimer = null;
+    this.peerName = null; this.connectTimer = null; this.pending = false;
   }
   emit(method, ...args) { try { this.cb[method]?.(...args); } catch { /* UI gone */ } }
 
@@ -67,22 +68,29 @@ class Session {
   async pollLoop(isHost) {
     this.polling = true;
     while (!this.stopped) {
+      const t0 = Date.now();
       try {
-        const snap = await api(`/api/signal?code=${encodeURIComponent(this.code)}&token=${encodeURIComponent(this.token)}&since=${this.since}`);
+        // Long-poll (8s): server responds the instant a message lands — near-zero signaling latency.
+        const snap = await api(`/api/signal?code=${encodeURIComponent(this.code)}&token=${encodeURIComponent(this.token)}&since=${this.since}&wait=8`);
         this.since = snap.next;
-        for (const m of snap.messages) await this.onSignal(m, isHost);
+        for (const m of snap.messages) await this.onSignal(m, isHost, snap);
         if (snap.peerName) this.peerName = snap.peerName;
+        if (!snap.messages.length && Date.now() - t0 < 200) await new Promise((r) => setTimeout(r, 250));
       } catch (err) {
+        if (this.finished && /Beam ended|Room not found/.test(err.message)) { this.stop(); break; }
+        if (this.pending && /Not part of this beam/.test(err.message)) {
+          this.emit('onError', new Error('Your join request expired (the sender took too long). Tap Continue to ask again.'));
+          this.stop(); break;
+        }
         if (/Beam ended|Room not found/.test(err.message)) { this.emit('onError', new Error('This beam has ended or expired.')); this.stop(); break; }
-        // transient network hiccup — keep polling
+        await new Promise((r) => setTimeout(r, 300)); // transient hiccup — keep polling
       }
-      await new Promise((r) => setTimeout(r, 700));
     }
     this.polling = false;
   }
 
   setupPC() {
-    this.pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    this.pc = new RTCPeerConnection({ iceServers: ICE_SERVERS, iceCandidatePoolSize: 4 });
     this.pc.onicecandidate = (e) => {
       if (e.candidate) this.signal({ type: 'ice', payload: e.candidate.toJSON() }).catch(() => {});
     };
@@ -105,7 +113,7 @@ class Session {
 
   wireChannel(dc) {
     this.dc = dc;
-    dc.bufferedAmountLowThreshold = 1024 * 1024;
+    dc.bufferedAmountLowThreshold = 2 * 1024 * 1024;
     clearTimeout(this.connectTimer);
     dc.onopen = () => this.emit('onConnected', this.peerName);
     dc.onclose = () => { if (!this.stopped) this.emit('onError', new Error('Connection closed.')); };
@@ -145,18 +153,31 @@ export class Sender extends Session {
     this.armConnectTimeout();
     return res;
   }
+  // Sender permission: accept/reject a receiver's join request.
+  async respond(requestId, accept) {
+    await api('/api/room', { method: 'POST', body: JSON.stringify({ action: 'respond', code: this.code, token: this.token, requestId, accept }) });
+  }
+  async startOffer(peerName) {
+    this.peerName = peerName || this.peerName;
+    this.emit('onPeerJoined', this.peerName);
+    this.offerSent = true;
+    this.setupPC();
+    this.wireChannel(this.pc.createDataChannel('dropbeam'));
+    try {
+      const offer = await this.pc.createOffer();
+      await this.pc.setLocalDescription(offer);
+      await this.signal({ type: 'offer', payload: this.pc.localDescription.toJSON() });
+    } catch (e) { this.emit('onError', e); }
+  }
   async onSignal(m) {
-    if (m.type === 'peer-joined' && !this.offerSent) {
-      this.peerName = m.payload?.name || this.peerName;
-      this.emit('onPeerJoined', this.peerName);
-      this.offerSent = true;
-      this.setupPC();
-      this.wireChannel(this.pc.createDataChannel('dropbeam'));
-      try {
-        const offer = await this.pc.createOffer();
-        await this.pc.setLocalDescription(offer);
-        await this.signal({ type: 'offer', payload: this.pc.localDescription.toJSON() });
-      } catch (e) { this.emit('onError', e); }
+    if (m.type === 'join-request') {
+      this.emit('onJoinRequest', { name: m.payload?.name || 'Receiver', requestId: m.payload?.requestId });
+    } else if (m.type === 'join-cancelled') {
+      this.emit('onJoinGone');
+    } else if (m.type === 'join-accepted' && !this.offerSent) {
+      await this.startOffer(m.payload?.peerName);
+    } else if (m.type === 'peer-joined' && !this.offerSent) {
+      await this.startOffer(m.payload?.name);
     } else if (m.type === 'answer' && this.pc) {
       await this.pc.setRemoteDescription(m.payload).catch(() => {});
     } else if (m.type === 'ice' && this.pc) {
@@ -203,15 +224,51 @@ export class Receiver extends Session {
   }
   async start() {
     const pinHash = await hashPin(this.code, this.pin);
-    const res = await api('/api/room', { method: 'POST', body: JSON.stringify({ action: 'join', code: this.code, pinHash, name: this.name }) });
-    this.token = res.token;
+    const res = await api('/api/room', { method: 'POST', body: JSON.stringify({ action: 'join-request', code: this.code, pinHash, name: this.name }) });
+    this.token = res.joinToken; // provisional — can only poll for the sender's decision
+    this.pending = true;
+    this.requestId = res.requestId;
     this.peerName = res.hostName;
-    this.emit('onJoined', res.hostName);
+    this.emit('onRequested', res.hostName);
     this.pollLoop(false);
-    this.armConnectTimeout();
     return res;
   }
-  async onSignal(m) {
+  // Withdraw a pending request (does not touch the sender's room).
+  async cancelRequest() {
+    this.stop();
+    try { this.pc?.close(); } catch {}
+    if (this.pending && this.token) {
+      await api('/api/room', { method: 'POST', body: JSON.stringify({ action: 'cancel-request', code: this.code, token: this.token }) }).catch(() => {});
+    }
+    this.pending = false;
+    this.leftRoom = true;
+  }
+  close() {
+    if (this.pending) { this.cancelRequest(); return; }
+    if (this.rejectedOut || this.leftRoom) { this.stop(); try { this.dc?.close(); } catch {} try { this.pc?.close(); } catch {} return; }
+    super.close();
+  }
+  async onSignal(m, _isHost, snap) {
+    // Ignore stale decisions from earlier requests in this room's backlog.
+    if (this.pending && (m.type === 'join-accepted' || m.type === 'join-rejected')
+        && m.payload?.requestId && this.requestId && m.payload.requestId !== this.requestId) return;
+    if (this.pending && m.type === 'join-accepted') {
+      this.token = m.payload.token;
+      this.pending = false;
+      // Rewind past only the decision: offer/ICE in the same batch arrive on the next guest poll.
+      if (snap?.decisionIndex != null) this.since = snap.decisionIndex + 1;
+      this.peerName = m.payload.hostName || this.peerName;
+      this.emit('onAccepted', this.peerName);
+      this.armConnectTimeout();
+      return;
+    }
+    if (this.pending && m.type === 'join-rejected') {
+      this.pending = false;
+      this.rejectedOut = true;
+      this.emit('onRejected', new Error('The sender rejected your join request.'));
+      this.stop();
+      return;
+    }
     if (m.type === 'offer') {
       this.setupPC();
       this.pc.ondatachannel = (e) => this.wireChannel(e.channel);
@@ -241,6 +298,7 @@ export class Receiver extends Session {
           const file = { id: msg.id, name: f.name, size: f.size, type: f.type, text: f.text, blob, url: URL.createObjectURL(blob) };
           this.emit('onFile', file);
         } else if (msg.t === 'done') {
+          this.finished = true;
           this.emit('onDone');
         }
         return;

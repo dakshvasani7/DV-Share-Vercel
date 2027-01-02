@@ -40,7 +40,7 @@ function png(size, pixel) {
 const lerp = (a, b, t) => a + (b - a) * t;
 function grad(u, v) { // violet → pink → cyan diagonal
   const t = (u + v) / 2;
-  const c1 = [139, 92, 246], c2 = [236, 72, 153], c3 = [6, 182, 212];
+  const c1 = [36, 68, 255], c2 = [23, 48, 206], c3 = [36, 68, 255];
   const mix = t < 0.5 ? c1.map((c, i) => lerp(c, c2[i], t * 2)) : c2.map((c, i) => lerp(c, c3[i], (t - 0.5) * 2));
   return mix.map(Math.round);
 }

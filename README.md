@@ -6,8 +6,9 @@ Send files with a **QR code + 6-character code + 4-digit PIN**. Files stream
 
 - 🌐 **Web app** → deploy to **Vercel** (below)
 - 📱 **Android APK** → built by **GitHub Actions** (below) — plus it's a PWA you can install today
-- 🔒 **PIN system** → receiver must enter the sender's 4-digit PIN; wrong PINs are rejected (and rate-limited)
+- 🔒 **PIN + permission** → receiver enters the 4-digit PIN, then the **sender must Accept** the join request (Reject sends them away). Wrong PINs are rejected and rate-limited; optional browser notifications ping the sender.
 - 📷 **QR pairing** → sender shows a QR; receiver scans it with the camera or types the code
+- ⚡ **Fast** → long-poll signaling (near-zero handshake latency), 64 KB chunks with backpressure, lazy-loaded QR libraries, stale-while-revalidate service worker
 
 ---
 
@@ -75,14 +76,16 @@ the right choice for personal sideloading; skip Play Store signing entirely.)
 Sender (PC/phone)                Server (Vercel /api)              Receiver (phone/PC)
   pick files + PIN ─ create room ──► stores PIN hash only
   show QR + code + PIN ─────────── scan QR / type code ───────────► enter PIN
-                                                              join ──► verifies PIN hash
-  ◄────────────── WebRTC offer/answer/ICE relayed by polling ────►
+                                                     request join ──► verifies PIN hash, marks PENDING
+  ◄──── "X wants to join your beam" ── sender clicks Accept / Reject ──┘
+  ◄────────────── WebRTC offer/answer/ICE (long-poll relay) ─────►
   files stream ════════════════ DataChannel (encrypted) ════════►  download / copy text
 ```
 
 - **PINs** are SHA-256 hashed client-side; the server stores only the hash.
 - Each side gets an unguessable room token after PIN verification — only they can poll the room.
-- Rooms auto-expire after 1 hour. 10 wrong PINs locks the beam.
+- Rooms auto-expire after 1 hour; join requests expire after 2 minutes. 10 wrong PINs locks the beam.
+- Until the sender Accepts, a receiver is "pending": it can only poll for the decision — no signaling, no files.
 - Files are held in receiver RAM while assembling (fine for typical photos/videos/docs;
   very large multi-GB files are better on PC browsers).
 

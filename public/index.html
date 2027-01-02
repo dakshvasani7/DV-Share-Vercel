@@ -3,14 +3,16 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#070812">
+<meta name="theme-color" content="#f2efe6">
 <meta name="description" content="DropBeam — beam files between your PC and phone instantly. No cables, no accounts. Just a QR code and a PIN.">
 <title>DropBeam — Beam files anywhere</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;600;700;800&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/css/styles.css">
 </head>
 <body>
@@ -31,11 +33,11 @@
 
 <main>
   <section class="hero">
-    <p class="eyebrow">PC ↔ PHONE · PHONE ↔ PHONE · PC ↔ PC</p>
-    <h1>Files that <span class="grad">fly.</span></h1>
-    <p class="sub">Drop anything on one device, beam it to another with a QR scan and a 4-digit PIN. No cables, no accounts, no cloud uploads — files travel directly between your devices.</p>
+    <p class="eyebrow"><span class="eyebrow-mark">New</span> PC ↔ phone · phone ↔ phone · PC ↔ PC</p>
+    <h1>Beam anything.<br><em>One click.</em></h1>
+    <p class="sub">Drop files on one device, scan the QR on another, accept the join — done. No cables, no accounts, no cloud uploads. Files travel directly between your devices at full speed.</p>
     <div class="chips">
-      <span>⚡ Instant pairing</span><span>🔒 PIN-protected</span><span>🚀 No size middleman</span><span>📱 App + web</span>
+      <span>✓ Instant pairing</span><span>✓ PIN + sender approval</span><span>✓ No size middleman</span><span>✓ App + web</span>
     </div>
   </section>
 
@@ -93,6 +95,17 @@
             <div class="bigcode pin"><span id="roomPin">—</span></div>
             <button class="btn secondary" id="copyLinkBtn" type="button">🔗 Copy invite link</button>
             <p class="statuspill" id="sendStatus">⏳ Waiting for the other device…</p>
+            <div class="joinreq" id="joinRequestCard" hidden>
+              <div class="joinreq-head">
+                <span class="joinreq-avatar" id="joinReqAvatar">?</span>
+                <div><strong id="joinReqName">Someone</strong><small>wants to join this beam — accept to start transferring</small></div>
+              </div>
+              <div class="joinreq-btns">
+                <button class="btn primary" id="acceptJoinBtn" type="button">✓ Accept</button>
+                <button class="btn danger-ghost" id="rejectJoinBtn" type="button">Reject</button>
+              </div>
+            </div>
+            <button class="btn ghost sm notifybtn" id="notifyBtn" type="button" hidden>🔔 Notify me when someone wants to join</button>
             <p class="hint">Keep this tab open until the transfer finishes. The beam expires in 1 hour.</p>
           </div>
         </div>
@@ -172,8 +185,7 @@
 
 <div class="toasts" id="toasts"></div>
 <script src="/config.js"></script>
-<script src="/vendor/qrcode.js"></script>
-<script src="/vendor/jsQR.js"></script>
+<!-- QR libraries load lazily on demand (fast first paint): see loadVendor() in app.js -->
 <script type="module" src="/js/app.js"></script>
 </body>
 </html>
