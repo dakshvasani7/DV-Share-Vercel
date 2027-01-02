@@ -8,8 +8,9 @@ Send files with a **QR code + 6-character code + 4-digit PIN**. Files stream
 - 📱 **Android APK** → built by **GitHub Actions** (below) — plus it's a PWA you can install today
 - 🔒 **PIN + permission** → receiver enters the 4-digit PIN, then the **sender must Accept** the join request (Reject sends them away). Wrong PINs are rejected and rate-limited; optional browser notifications ping the sender.
 - 📷 **QR pairing** → sender shows a QR; receiver scans it with the camera or types the code
-- ⚡ **Fast & reliable** → encrypted MQTT relay by default (no shared server state, connects in seconds), QoS 0 signaling, adaptive **up to 256 KB** DataChannel chunks with a 16 MB send buffer, buffered ICE candidates, lazy-loaded QR libraries, network-first service worker, Wake Lock while transferring
-- 🌙 **Dark theme** → deep-night glass UI with neon lime + electric indigo accents
+- ⚡ **Fast & reliable** → encrypted MQTT relay by default (no shared server state, connects in seconds), **pre-warmed WebRTC connection** (offer + ICE gathered as soon as someone asks to join, so Accept connects instantly), QoS 0 signaling, adaptive **up to 256 KB** DataChannel chunks with an 8 MB send buffer and queue-full retry, buffered ICE candidates, lazy-loaded QR libraries, network-first service worker, Wake Lock while transferring
+- 📋 **Clipboard + screenshot** → **Paste clipboard** adds a copied image or text, **Ctrl+V** pastes files/images straight in, **Screenshot** captures your screen (desktop) or picks a saved screenshot (phone), and you can beam a link/snippet without leaving the page
+- ◼️ **Dark editorial theme** → flat ink panels, warm paper text, hairline rules, hard offset shadows, acid-lime accent (Manrope + Instrument Serif + JetBrains Mono)
 
 ---
 
@@ -117,6 +118,9 @@ Sender (PC/phone)                Server (Vercel /api)              Receiver (pho
   link/QR always includes `transport=…`, and opening it jumps straight to the PIN pad.
 - **No silent transport switching:** if the relay is unreachable the app says so instead of falling
   back to an API server that can't know about the room.
+- **Pre-warmed connection:** when a join request arrives (before you even tap Accept) the sender
+  builds the peer connection, data channel, offer and gathers ICE candidates in the background;
+  Accept ships the ready-made offer at once. Reject discards it.
 - **Buffered ICE candidates:** candidates that arrive before the offer/answer is applied are queued
   and flushed (fast relays used to cause dropped candidates and stuck "connecting").
 - **Relay fallback:** STUN + TURN candidates are gathered; if the direct route fails within ~20s the

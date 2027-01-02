@@ -1,7 +1,7 @@
-/* DropBeam service worker (v3): network-first for pages AND assets, cache only as an
+/* DropBeam service worker (v4): network-first for pages AND assets, cache only as an
    offline fallback. Network-first means a phone and a PC always run the same freshly
    deployed app version (no stale-JS transport mismatches). Never caches /api. */
-const CACHE = 'dropbeam-v3';
+const CACHE = 'dropbeam-v4';
 const SHELL = ['/', '/index.html', '/css/styles.css', '/config.js', '/manifest.webmanifest', '/favicon.svg',
   '/icons/icon-192.png', '/icons/icon-512.png'];
 

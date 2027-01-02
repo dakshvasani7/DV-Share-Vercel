@@ -16,6 +16,7 @@ const els = {
   pinModal: $('pinModal'), pinDots: [...$('pinDots').children], pinError: $('pinError'), pinModalCode: $('pinModalCode'),
   scanModal: $('scanModal'), scanVideo: $('scanVideo'), scanHint: $('scanHint'),
   historyCard: $('historyCard'), historyList: $('historyList'), serverDot: $('serverDot'), serverText: $('serverText'),
+  shotInput: $('shotInput'),
 };
 
 const isPhone = matchMedia('(pointer: coarse)').matches && innerWidth < 820;
@@ -48,10 +49,12 @@ async function pickTransportKind() {
 }
 
 function toast(msg, kind = '') {
+  const wrap = $('toasts');
   const t = document.createElement('div');
   t.className = `toast ${kind}`; t.textContent = msg;
-  $('toasts').appendChild(t);
-  setTimeout(() => t.remove(), 4200);
+  wrap.appendChild(t);
+  while (wrap.children.length > 3) wrap.firstElementChild.remove();
+  setTimeout(() => t.remove(), 3200);
 }
 const fmtBytes = (n) => {
   if (!n) return '0 B';
@@ -100,14 +103,120 @@ els.fileInput.addEventListener('change', () => { addFiles(els.fileInput.files); 
 for (const ev of ['dragenter', 'dragover']) els.dropzone.addEventListener(ev, (e) => { e.preventDefault(); els.dropzone.classList.add('drag'); });
 for (const ev of ['dragleave', 'drop']) els.dropzone.addEventListener(ev, (e) => { e.preventDefault(); els.dropzone.classList.remove('drag'); });
 els.dropzone.addEventListener('drop', (e) => addFiles(e.dataTransfer.files));
-document.addEventListener('paste', (e) => { if (e.clipboardData?.files?.length && !$('viewSend').hidden) addFiles(e.clipboardData.files); });
-$('addTextBtn').onclick = () => {
-  const text = els.textInput.value.trim();
-  if (!text) return;
-  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-  queue.push({ id: newId(), name: `message-${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }).replace(/[: ]/g, '')}.txt`, size: blob.size, type: 'text/plain', blob, text: true, textBody: text });
-  els.textInput.value = '';
+
+// ---------- quick capture: add any Blob / text snippet to the queue ----------
+const pad2 = (n) => String(n).padStart(2, '0');
+function stamp() {
+  const d = new Date();
+  return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
+}
+const shortTime = () => `${pad2(new Date().getHours())}${pad2(new Date().getMinutes())}`;
+function addItem(name, type, blob, extra = {}) {
+  queue.push({ id: newId(), name, size: blob.size, type: type || 'application/octet-stream', blob, ...extra });
   renderQueue();
+}
+function addTextSnippet(text, prefix = 'message') {
+  const body = String(text ?? '').trim();
+  if (!body) return false;
+  const blob = new Blob([body], { type: 'text/plain;charset=utf-8' });
+  addItem(`${prefix}-${shortTime()}.txt`, 'text/plain;charset=utf-8', blob, { text: true, textBody: body });
+  return true;
+}
+
+// Ctrl+V while on the Send tab: files AND clipboard images become queue items.
+document.addEventListener('paste', (e) => {
+  if ($('viewSend').hidden) return;
+  const files = [...(e.clipboardData?.files || [])];
+  if (!files.length && e.clipboardData?.items) {
+    for (const it of e.clipboardData.items) {
+      if (it.kind !== 'file') continue;
+      const f = it.getAsFile();
+      if (f) files.push(f);
+    }
+  }
+  if (!files.length) return;
+  e.preventDefault();
+  // Pasted screenshots usually arrive as an unnamed blob or a generic "image.png" —
+  // give them a dated name so several pastes don't overwrite each other.
+  const genericName = (name) => !name || !/\.[a-z0-9]{2,5}$/i.test(name) || /^image\.[a-z0-9]{2,5}$/i.test(name);
+  const renamed = files.map((f, i) => (f.type?.startsWith('image/') && genericName(f.name)
+    ? new File([f], `clipboard-${stamp()}${files.length > 1 ? `-${i + 1}` : ''}.${(f.type.split('/')[1] || 'png').replace('jpeg', 'jpg').split('+')[0]}`, { type: f.type })
+    : f));
+  addFiles(renamed);
+  toast(`Added ${renamed.length} item${renamed.length === 1 ? '' : 's'} from clipboard`);
+});
+
+// Clipboard button: images first, then text (needs HTTPS/localhost + permission).
+async function pasteClipboard() {
+  if (navigator.clipboard?.read) {
+    try {
+      const items = await navigator.clipboard.read();
+      for (const item of items) {
+        const imgType = item.types.find((t) => t.startsWith('image/'));
+        if (imgType) {
+          const blob = await item.getType(imgType);
+          const ext = (imgType.split('/')[1] || 'png').replace('jpeg', 'jpg').split('+')[0];
+          addItem(`clipboard-${stamp()}.${ext}`, imgType, blob);
+          toast('Clipboard image added');
+          return;
+        }
+      }
+      for (const item of items) {
+        if (!item.types.includes('text/plain')) continue;
+        const text = (await (await item.getType('text/plain')).text()).trim();
+        if (addTextSnippet(text, 'clipboard')) { toast('Clipboard text added'); return; }
+      }
+      toast('Clipboard is empty');
+      return;
+    } catch { /* permission denied / read() unsupported — fall back to plain text */ }
+  }
+  try {
+    const text = (await navigator.clipboard.readText() || '').trim();
+    if (addTextSnippet(text, 'clipboard')) toast('Clipboard text added');
+    else toast('Clipboard is empty — or paste with Ctrl+V');
+  } catch {
+    toast('Clipboard blocked by the browser — press Ctrl+V instead', 'bad');
+    els.textInput.focus();
+  }
+}
+$('clipboardBtn').onclick = pasteClipboard;
+
+// Screenshot button: captures the screen via getDisplayMedia (desktop) and falls back to
+// an image picker (phones / unsupported browsers) so a saved screenshot can be attached.
+async function captureScreenshot() {
+  if (navigator.mediaDevices?.getDisplayMedia) {
+    let stream = null;
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      const video = document.createElement('video');
+      video.muted = true; video.playsInline = true; video.srcObject = stream;
+      await video.play().catch(() => {});
+      for (let i = 0; i < 40 && !video.videoWidth; i++) await new Promise((r) => setTimeout(r, 50));
+      await new Promise((r) => setTimeout(r, 160)); // let the first full frame paint
+      const w = video.videoWidth, h = video.videoHeight;
+      if (!w || !h) throw new Error('No frame');
+      const canvas = document.createElement('canvas');
+      canvas.width = w; canvas.height = h;
+      canvas.getContext('2d').drawImage(video, 0, 0, w, h);
+      const blob = await new Promise((r) => canvas.toBlob(r, 'image/png'));
+      if (!blob) throw new Error('Capture failed');
+      addItem(`screenshot-${stamp()}.png`, 'image/png', blob, { shot: true });
+      toast('Screenshot added');
+      return;
+    } catch (e) {
+      // User closed the screen picker → do nothing. Anything else → image picker fallback.
+      if (e?.name === 'NotAllowedError' || e?.name === 'AbortError') return;
+    } finally {
+      try { stream?.getTracks().forEach((t) => t.stop()); } catch {}
+    }
+  }
+  els.shotInput.click();
+}
+$('shotBtn').onclick = captureScreenshot;
+els.shotInput.addEventListener('change', () => { addFiles(els.shotInput.files); els.shotInput.value = ''; });
+
+$('addTextBtn').onclick = () => {
+  if (addTextSnippet(els.textInput.value)) els.textInput.value = '';
 };
 
 // ---------- sender PIN boxes ----------
@@ -237,7 +346,7 @@ els.createBtn.onclick = async () => {
           els.roomCode.textContent = c; els.roomPin.textContent = pin;
           drawQr(inviteLink(c));
           sendTracker.reset();
-          setSendStatus('⏳ Waiting for the other device to scan & enter the PIN…');
+          setSendStatus('Waiting for the other device to scan & enter the PIN…');
           els.sendRoom.scrollIntoView({ behavior: 'smooth', block: 'center' });
         },
         onJoinRequest({ name, requestId }) {
@@ -246,7 +355,7 @@ els.createBtn.onclick = async () => {
           els.joinReqAvatar.textContent = (name.trim()[0] || '?').toUpperCase();
           els.joinRequestCard.hidden = false;
           els.acceptJoinBtn.disabled = els.rejectJoinBtn.disabled = false;
-          setSendStatus(`📲 ${name} wants to join — accept to start beaming`);
+          setSendStatus(`${name} wants to join — accept to start beaming`);
           toast(`${name} wants to join your beam`);
           if (Notification.permission === 'granted') {
             try { new Notification('DropBeam — join request', { body: `${name} wants to join your beam. Tap Accept in DropBeam.` }); } catch {}
@@ -255,21 +364,21 @@ els.createBtn.onclick = async () => {
         onJoinGone() {
           els.joinRequestCard.hidden = true;
           pendingRequestId = null;
-          if (els.sendProgress.hidden) setSendStatus('⏳ Waiting for the other device to scan & enter the PIN…');
+          if (els.sendProgress.hidden) setSendStatus('Waiting for the other device to scan & enter the PIN…');
         },
-        onRetry(text) { setSendStatus(`🔁 ${text}`); },
+        onRetry(text) { setSendStatus(text); },
         onStatus(text) { setSendStatus(text); },
-        onPeerJoined(name) { setSendStatus(`📲 ${name || 'Receiver'} accepted — connecting…`); },
-        onConnected(name) { setSendStatus(`✅ Connected to ${name || 'receiver'} — beaming now…`, true); els.sendProgress.hidden = false; },
+        onPeerJoined(name) { setSendStatus(`${name || 'Receiver'} accepted — connecting…`); },
+        onConnected(name) { setSendStatus(`Connected to ${name || 'receiver'} — beaming now…`, true); els.sendProgress.hidden = false; },
         onProgress(p) { sendTracker.update(p); },
         onDone() {
-          setSendStatus('🎉 Beam complete! You can close this tab.', true);
+          setSendStatus('Beam complete. You can close this tab.', true);
           els.sendAnotherBtn.hidden = false;
           const total = queue.reduce((n, f) => n + f.size, 0);
           pushHistory({ dir: 'Sent', label: queue.length === 1 ? queue[0].name : `${queue.length} files`, size: total });
-          toast('Beam complete 🎉', 'good');
+          toast('Beam complete', 'good');
         },
-        onError(e) { showSendError(e.message); setSendStatus(`⚠️ ${e.message}`, false); els.createBtn.disabled = false; },
+        onError(e) { showSendError(e.message); setSendStatus(e.message, false); els.createBtn.disabled = false; },
       },
     });
     await sender.start();
@@ -298,7 +407,7 @@ els.rejectJoinBtn.onclick = async () => {
   try { await sender.respond(pendingRequestId, false); } catch {}
   els.joinRequestCard.hidden = true;
   pendingRequestId = null;
-  setSendStatus('⏳ Waiting for the other device to scan & enter the PIN…');
+  setSendStatus('Waiting for the other device to scan & enter the PIN…');
   toast('Join request rejected');
 };
 if ('Notification' in window && Notification.permission === 'default') {
@@ -306,7 +415,7 @@ if ('Notification' in window && Notification.permission === 'default') {
   els.notifyBtn.onclick = async () => {
     const p = await Notification.requestPermission();
     els.notifyBtn.hidden = p !== 'default';
-    toast(p === 'granted' ? 'You’ll get notified of join requests 🔔' : 'Notifications not granted — keep this tab visible');
+    toast(p === 'granted' ? 'You’ll get notified of join requests' : 'Notifications not granted — keep this tab visible');
   };
 }
 $('copyCodeBtn').onclick = () => navigator.clipboard?.writeText(els.roomCode.textContent).then(() => toast('Code copied'));
@@ -374,19 +483,19 @@ async function joinBeam(code) {
       onStatus(text) { setRecvStatus(text); },
       onRequested(host) {
         els.recvProgress.hidden = true;
-        setRecvStatus(`⏳ Request sent — waiting for ${host || 'the sender'} to accept…`);
+        setRecvStatus(`Request sent — waiting for ${host || 'the sender'} to accept…`);
       },
       onAccepted(host) {
         els.recvProgress.hidden = false;
-        setRecvStatus(`✅ ${host || 'Sender'} accepted your request — connecting…`, true);
-        toast(`${host || 'Sender'} accepted 🎉`);
+        setRecvStatus(`${host || 'Sender'} accepted your request — connecting…`, true);
+        toast(`${host || 'Sender'} accepted`, 'good');
       },
       onRejected() {
         els.recvProgress.hidden = true;
-        setRecvStatus('🚫 The sender rejected your request');
+        setRecvStatus('The sender rejected your request');
         showRecvError('The sender rejected your join request. Ask them to accept it, then tap Continue to try again.');
       },
-      onConnected(host) { els.recvProgress.hidden = false; setRecvStatus(`✅ Connected to ${host || 'sender'} — receiving…`, true); },
+      onConnected(host) { els.recvProgress.hidden = false; setRecvStatus(`Connected to ${host || 'sender'} — receiving…`, true); },
       onProgress(p) { recvTracker.update(p); },
       async onFile(f) {
         receivedFiles.push(f);
@@ -409,22 +518,22 @@ async function joinBeam(code) {
         try { dl.click(); } catch { /* popup blockers: user can tap Download */ }
       },
       onDone() {
-        setRecvStatus('🎉 Transfer complete! Files are saved above.', true);
+        setRecvStatus('Transfer complete. Files are saved above.', true);
         const total = receivedFiles.reduce((n, f) => n + f.size, 0);
         if (receivedFiles.length) pushHistory({ dir: 'Received', label: receivedFiles.length === 1 ? receivedFiles[0].name : `${receivedFiles.length} files`, size: total });
-        toast('Transfer complete 🎉', 'good');
+        toast('Transfer complete', 'good');
       },
-      onError(e) { setRecvStatus(`⚠️ ${e.message}`); showRecvError(e.message); },
+      onError(e) { setRecvStatus(e.message); showRecvError(e.message); },
     },
   });
   try { await receiver.start(); }
   catch (e) {
     // Wrong PIN lands here — offer another try instead of a dead end.
     if (/Wrong PIN|Too many/.test(e.message)) {
-      setRecvStatus('⚠️ Could not connect.');
+      setRecvStatus('Could not connect.');
       showRecvError(`${e.message} Tap Continue to try again.`);
       pinErrorShow(e.message);
-    } else { setRecvStatus(`⚠️ ${e.message}`); showRecvError(e.message); }
+    } else { setRecvStatus(e.message); showRecvError(e.message); }
   }
 }
 $('joinBtn').onclick = () => joinBeam(els.joinCode.value);

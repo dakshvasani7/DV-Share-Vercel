@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#080a12">
+<meta name="theme-color" content="#0b0c0e">
 <meta name="color-scheme" content="dark">
 <meta name="description" content="DropBeam — beam files between your PC and phone instantly. No cables, no accounts. Just a QR code and a PIN.">
 <title>DropBeam — Beam files anywhere</title>
@@ -14,39 +14,36 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="preconnect" href="https://broker.emqx.io" crossorigin>
 <link rel="preload" as="script" href="/vendor/mqtt.min.js">
-<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/css/styles.css">
 </head>
 <body>
-<div class="blob b1" aria-hidden="true"></div>
-<div class="blob b2" aria-hidden="true"></div>
-<div class="blob b3" aria-hidden="true"></div>
 
 <header class="nav">
   <a class="brand" href="/">
-    <span class="logo">⚡</span>
+    <span class="logo" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M13.5 2 4.5 13.6h5.7L9 22l10.5-12.2h-6.2z"/></svg></span>
     <span>Drop<b>Beam</b></span>
   </a>
   <div class="nav-right">
-    <span class="status-dot" id="serverDot" title="Checking server…"><i></i><em id="serverText">…</em></span>
+    <span class="status-dot" id="serverDot" title="Checking connection…"><i></i><em id="serverText">…</em></span>
     <button class="btn ghost sm" id="installBtn" hidden>Get the app</button>
   </div>
 </header>
 
 <main>
   <section class="hero">
-    <p class="eyebrow"><span class="eyebrow-mark">New</span> PC ↔ phone · phone ↔ phone · PC ↔ PC</p>
+    <p class="eyebrow"><span class="eyebrow-mark">Direct</span> PC ↔ phone · phone ↔ phone · PC ↔ PC</p>
     <h1>Beam anything.<br><em>One click.</em></h1>
-    <p class="sub">Drop files on one device, scan the QR on another, enter the PIN, accept the join — done. No cables, no accounts, no cloud uploads. Files travel directly between your devices at full speed.</p>
-    <div class="chips">
-      <span>✓ Connects in seconds</span><span>✓ PIN + sender approval</span><span>✓ End-to-end encrypted</span><span>✓ App + web</span>
+    <p class="sub">Drop files on one device, scan the QR on another, enter the PIN, accept the join. No cables, no accounts, no cloud uploads — files travel straight between your devices.</p>
+    <div class="chips" aria-label="Highlights">
+      <span>Connects in seconds</span><span>PIN + sender approval</span><span>End-to-end encrypted</span><span>App + web</span>
     </div>
   </section>
 
   <section class="card">
     <div class="tabs" role="tablist">
-      <button class="tab active" id="tabSend" role="tab">📤 Send</button>
-      <button class="tab" id="tabReceive" role="tab">📥 Receive</button>
+      <button class="tab active" id="tabSend" role="tab">Send</button>
+      <button class="tab" id="tabReceive" role="tab">Receive</button>
     </div>
 
     <!-- SEND -->
@@ -56,10 +53,25 @@
       </label>
 
       <div class="dropzone" id="dropzone" tabindex="0">
-        <div class="dz-icon">☁️⬆</div>
+        <div class="dz-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+        </div>
         <p><strong>Drop files here</strong> or <span class="linklike">browse</span></p>
-        <small>Photos, videos, zips, docs — as many as you like. Paste files with Ctrl+V too.</small>
+        <small>Photos, videos, zips, docs — as many as you like. Paste with Ctrl+V too.</small>
         <input type="file" id="fileInput" multiple hidden>
+      </div>
+
+      <div class="quickrow">
+        <button class="btn secondary sm" id="clipboardBtn" type="button">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="3" width="8" height="4" rx="1"/><path d="M16 5h2a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2"/></svg>
+          Paste clipboard
+        </button>
+        <button class="btn secondary sm" id="shotBtn" type="button">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8V5a1 1 0 0 1 1-1h3"/><path d="M16 4h3a1 1 0 0 1 1 1v3"/><path d="M20 16v3a1 1 0 0 1-1 1h-3"/><path d="M8 20H5a1 1 0 0 1-1-1v-3"/><circle cx="12" cy="12" r="3"/></svg>
+          Screenshot
+        </button>
+        <span class="quickhint">Adds clipboard text/image, or captures your screen</span>
+        <input type="file" id="shotInput" accept="image/*" hidden>
       </div>
 
       <div class="textbeam">
@@ -72,16 +84,16 @@
 
       <div class="pinrow">
         <div>
-          <label class="flabel">Set a 4-digit PIN</label>
+          <label class="flabel" for="pinBoxes">Set a 4-digit PIN</label>
           <small class="hint">Your receiver needs this + the code to connect.</small>
         </div>
         <div class="pinboxes" id="pinBoxes">
           <input inputmode="numeric" maxlength="1" aria-label="PIN digit 1"><input inputmode="numeric" maxlength="1" aria-label="PIN digit 2"><input inputmode="numeric" maxlength="1" aria-label="PIN digit 3"><input inputmode="numeric" maxlength="1" aria-label="PIN digit 4">
-          <button class="iconbtn" id="genPinBtn" type="button" title="Generate a random PIN">🎲</button>
+          <button class="iconbtn" id="genPinBtn" type="button" title="Generate a random PIN" aria-label="Generate a random PIN">⚄</button>
         </div>
       </div>
 
-      <button class="btn primary big" id="createBtn">⚡ Create beam</button>
+      <button class="btn primary big" id="createBtn">Create beam</button>
       <p class="err" id="sendError" hidden></p>
 
       <div id="sendRoom" hidden>
@@ -95,20 +107,20 @@
             <div class="bigcode"><span id="roomCode">—</span><button class="btn mini" id="copyCodeBtn" type="button">Copy</button></div>
             <label class="flabel">PIN <small class="hint">(share this separately)</small></label>
             <div class="bigcode pin"><span id="roomPin">—</span></div>
-            <button class="btn secondary" id="copyLinkBtn" type="button">🔗 Copy invite link</button>
-            <p class="statuspill" id="sendStatus">⏳ Waiting for the other device…</p>
+            <button class="btn secondary" id="copyLinkBtn" type="button">Copy invite link</button>
+            <p class="statuspill" id="sendStatus">Waiting for the other device…</p>
             <div class="joinreq" id="joinRequestCard" hidden>
               <div class="joinreq-head">
                 <span class="joinreq-avatar" id="joinReqAvatar">?</span>
                 <div><strong id="joinReqName">Someone</strong><small>wants to join this beam — accept to start transferring</small></div>
               </div>
               <div class="joinreq-btns">
-                <button class="btn primary" id="acceptJoinBtn" type="button">✓ Accept</button>
+                <button class="btn primary" id="acceptJoinBtn" type="button">Accept</button>
                 <button class="btn danger-ghost" id="rejectJoinBtn" type="button">Reject</button>
               </div>
             </div>
-            <button class="btn ghost sm notifybtn" id="notifyBtn" type="button" hidden>🔔 Notify me when someone wants to join</button>
-            <p class="hint">Keep this tab open until the transfer finishes. The beam expires in 1 hour.</p>
+            <button class="btn ghost sm notifybtn" id="notifyBtn" type="button" hidden>Notify me when someone wants to join</button>
+            <p class="hint notifyhint">Keep this tab open until the transfer finishes. The beam expires in 1 hour.</p>
           </div>
         </div>
         <div id="sendProgress" hidden>
@@ -117,7 +129,7 @@
           <ul class="filelist progresslist" id="sendProgressList"></ul>
         </div>
         <div class="rowbtns">
-          <button class="btn secondary" id="sendAnotherBtn" type="button" hidden>⚡ Beam more</button>
+          <button class="btn secondary" id="sendAnotherBtn" type="button" hidden>Beam more</button>
           <button class="btn danger-ghost" id="closeBeamBtn" type="button">Close beam</button>
         </div>
       </div>
@@ -130,7 +142,10 @@
       </label>
 
       <div class="joinways">
-        <button class="btn primary big" id="scanBtn" type="button">📷 Scan QR code</button>
+        <button class="btn primary big" id="scanBtn" type="button">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8V6a2 2 0 0 1 2-2h2"/><path d="M16 4h2a2 2 0 0 1 2 2v2"/><path d="M20 16v2a2 2 0 0 1-2 2h-2"/><path d="M8 20H6a2 2 0 0 1-2-2v-2"/><path d="M7 12h10"/></svg>
+          Scan QR code
+        </button>
         <div class="or"><span>or enter the code</span></div>
         <div class="coderow">
           <input id="joinCode" maxlength="6" placeholder="ABC123" autocomplete="off" autocapitalize="characters" spellcheck="false">
@@ -147,7 +162,7 @@
           <ul class="filelist progresslist" id="recvList"></ul>
         </div>
         <div id="doneWrap" hidden>
-          <div class="donerow"><h3>Received 🎉</h3><button class="btn secondary sm" id="downloadAllBtn" type="button">Download all</button></div>
+          <div class="donerow"><h3>Received</h3><button class="btn secondary sm" id="downloadAllBtn" type="button">Download all</button></div>
           <ul class="filelist" id="doneList"></ul>
         </div>
         <div class="rowbtns"><button class="btn danger-ghost" id="cancelRecvBtn" type="button">Cancel</button></div>
@@ -160,7 +175,7 @@
     <ul class="filelist" id="historyList"></ul>
   </section>
 
-  <p class="fineprint">Files travel directly device-to-device over an encrypted WebRTC connection — the server only relays the handshake and never sees your files or your PIN. Works best on the same Wi-Fi or a phone hotspot when a strict network blocks direct connections.</p>
+  <p class="fineprint">Files travel directly device-to-device over an encrypted WebRTC connection — the server only relays the encrypted handshake and never sees your files or your PIN. Works best on the same Wi-Fi or a phone hotspot when a strict network blocks direct connections.</p>
 </main>
 
 <!-- PIN PAD -->

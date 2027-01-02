@@ -124,7 +124,10 @@ function loadScriptOnce(src, ready) {
 const MAX_CHUNK = 256 * 1024;      // upper bound for DataChannel messages (browsers negotiate max-message-size)
 const MIN_CHUNK = 16 * 1024;
 const DEFAULT_CHUNK = 64 * 1024;
-const HIGH_WATER = 16 * 1024 * 1024; // send buffer budget — keeps the pipe full on fast links
+// Keep our queue budget well below Chromium's hard 16 MB DataChannel cap — otherwise a fast
+// sender can outrun it and dc.send() throws "send queue is full". 8 MB is still plenty to keep
+// any real link saturated (≈80 ms of buffer at 100 MB/s).
+const HIGH_WATER = 8 * 1024 * 1024; // send buffer budget - keeps the pipe full on fast links
 const ENCRYPTED_API = new Set(['offer', 'answer', 'ice']);
 const ENCRYPTED_ALL = new Set(['offer', 'answer', 'ice', 'join-request', 'join-accepted', 'join-rejected', 'join-cancelled', 'bye']);
 
@@ -247,6 +250,8 @@ class Session {
     this.finished = false; this._wake = null; this._keyPromise = null;
     this._pinHashPromise = null;
     this._pendingIce = [];
+    this._gathering = false; // true while pre-warming: ICE candidates are collected, not sent yet
+    this._preIce = [];
     this.offerSent = false;
   }
   emit(method, ...args) { try { this.cb[method]?.(...args); } catch { /* UI gone */ } }
@@ -294,8 +299,6 @@ class Session {
   }
 
   async sendSignal(type, payload, extra) {
-    this._sentLog = this._sentLog || {};
-    this._sentLog[type] = (this._sentLog[type] || 0) + 1;
     const enc = await this.encryptPayload(payload);
     await this.transport.send({ type, payload: enc, ...extra });
   }
@@ -304,9 +307,6 @@ class Session {
     if (this.transport.decryptTypes.has(env.type)) {
       try { payload = await this.decryptPayload(payload); }
       catch {
-        this._recvLog = this._recvLog || {};
-        const k = env.type + '!';
-        this._recvLog[k] = (this._recvLog[k] || 0) + 1;
         // A join-request that fails to decrypt with the room key was almost certainly
         // sent with a wrong PIN. The sender answers with a plaintext "wrong PIN" notice
         // (contains no secrets) so the receiver gets instant feedback instead of waiting.
@@ -319,8 +319,6 @@ class Session {
         return; // wrong PIN / garbage / stale — drop silently
       }
     }
-    this._recvLog = this._recvLog || {};
-    this._recvLog[env.type] = (this._recvLog[env.type] || 0) + 1;
     await this.onSignal({ type: env.type, payload }, snap);
   }
 
@@ -355,7 +353,10 @@ class Session {
       ...(relay ? { iceTransportPolicy: 'relay' } : {}),
     });
     this.pc.onicecandidate = (e) => {
-      if (e.candidate) this.sendSignal('ice', e.candidate.toJSON()).catch(() => {});
+      if (!e.candidate) return;
+      const cand = e.candidate.toJSON();
+      if (this._gathering) this._preIce.push(cand); // pre-warm: hold until the offer is sent
+      else this.sendSignal('ice', cand).catch(() => {});
     };
     this.pc.onconnectionstatechange = () => {
       if (this.pc?.connectionState === 'failed') this._onPcFailed();
@@ -394,9 +395,11 @@ class Session {
   }
   _onChannelOpen() { this.emit('onConnected', this.peerName); }
 
-  async waitDrain() {
+  async waitDrain(force = false) {
     const dc = this.dc;
-    if (!dc || dc.bufferedAmount < HIGH_WATER) return;
+    if (!dc) return;
+    if (!force && dc.bufferedAmount < HIGH_WATER) return;
+    if (force && dc.bufferedAmount <= dc.bufferedAmountLowThreshold) return;
     await new Promise((resolve) => {
       const done = () => { cleanup(); resolve(); };
       const cleanup = () => {
@@ -408,6 +411,17 @@ class Session {
       dc.addEventListener('bufferedamountlow', done);
       dc.addEventListener('close', done);
     });
+  }
+  // Send one chunk; if the browser's internal queue is momentarily full (smaller cap than
+  // our budget, or a burst right after opening), drain and retry instead of failing the beam.
+  async sendChunk(view) {
+    const dc = this.dc;
+    for (let tries = 0; ; tries++) {
+      try { dc.send(view); return; } catch (e) {
+        if (dc.readyState !== 'open' || tries >= 30) throw e;
+        await this.waitDrain(true);
+      }
+    }
   }
 
   stop() { this.stopped = true; clearTimeout(this.connectTimer); this._releaseWake(); }
@@ -433,6 +447,40 @@ export class Sender extends Session {
     this.attempt = 0;
     this._startingOffer = false;
     this._retrying = false;
+    this._prime = null;   // pre-warmed connection: offer + ICE ready before Accept
+    this._primeAt = 0;
+  }
+  // Called as soon as a join request arrives: builds the peer connection, data channel and
+  // local offer, and gathers ICE candidates while the user decides. Tapping Accept then
+  // ships the already-prepared offer instead of starting from zero.
+  _prewarm() {
+    if (this._prime || this.offerSent || this.stopped) return this._prime;
+    this._prime = (async () => {
+      try {
+        this._gathering = true;
+        this._preIce = [];
+        await this.setupPC(false);
+        this.wireChannel(this.pc.createDataChannel('dropbeam'));
+        const offer = await this.pc.createOffer();
+        await this.pc.setLocalDescription(offer);
+        this._primeAt = Date.now();
+        return { pc: this.pc, sdp: this.pc.localDescription.toJSON() };
+      } catch {
+        this._cancelPrewarm();
+        return null;
+      }
+    })();
+    return this._prime;
+  }
+  _cancelPrewarm() {
+    this._gathering = false;
+    this._preIce = [];
+    this._prime = null;
+    this._primeAt = 0;
+    const dc = this.dc; this.dc = null; // detach first so onclose doesn't report an error
+    try { dc?.close(); } catch {}
+    try { this.pc?.close(); } catch {}
+    this.pc = null;
   }
   async start() {
     getIceServers(); // prime ICE config in parallel
@@ -480,12 +528,13 @@ export class Sender extends Session {
     if (this.transportKind === 'mqtt') {
       this.pendingRequestId = null;
       if (accept) this.acceptedRequestId = requestId;
-      else this.rejectedRequestId = requestId;
+      else { this.rejectedRequestId = requestId; this._cancelPrewarm(); }
       await this.sendSignal(accept ? 'join-accepted' : 'join-rejected', { requestId, peerName: this.name, hostName: this.name });
       // Our own accept message is filtered out by the MQTT transport (from === us),
       // so kick off the offer right here instead of waiting to receive it back.
       if (accept && !this.offerSent) await this.startOffer(this._joinerName);
     } else {
+      if (!accept) this._cancelPrewarm();
       await this.transport.respond(requestId, accept);
     }
   }
@@ -496,12 +545,36 @@ export class Sender extends Session {
       this.peerName = peerName || this.peerName;
       this.emit('onPeerJoined', this.peerName);
       this.offerSent = true;
-      await this.setupPC(relay);
-      this.wireChannel(this.pc.createDataChannel('dropbeam'));
-      const offer = await this.pc.createOffer();
-      await this.pc.setLocalDescription(offer);
-      await this.sendSignal('offer', this.pc.localDescription.toJSON());
-      this.armConnectTimeout(relay ? 35000 : 20000, () => this._onConnectTimeout());
+
+      // Reuse the pre-warmed connection when it's fresh, otherwise build from scratch.
+      let primed = null;
+      if (!relay && this._prime) {
+        const p = await this._prime;
+        const fresh = Date.now() - this._primeAt < 60000;
+        if (p && p.pc === this.pc && fresh && p.pc.signalingState === 'have-local-offer'
+            && !['failed', 'closed', 'disconnected'].includes(p.pc.connectionState)) {
+          primed = p;
+        } else {
+          this._cancelPrewarm();
+        }
+      }
+
+      if (primed) {
+        this._prime = null;
+        this._gathering = false; // anything gathered from here on trickles normally
+        await this.sendSignal('offer', primed.sdp);
+        for (const cand of this._preIce.splice(0)) await this.sendSignal('ice', cand).catch(() => {});
+        this.armConnectTimeout(20000, () => this._onConnectTimeout());
+      } else {
+        this._prime = null;
+        this._gathering = false;
+        await this.setupPC(relay);
+        this.wireChannel(this.pc.createDataChannel('dropbeam'));
+        const offer = await this.pc.createOffer();
+        await this.pc.setLocalDescription(offer);
+        await this.sendSignal('offer', this.pc.localDescription.toJSON());
+        this.armConnectTimeout(relay ? 35000 : 20000, () => this._onConnectTimeout());
+      }
     } catch (e) { this.emit('onError', e); }
     finally { this._startingOffer = false; }
   }
@@ -522,6 +595,8 @@ export class Sender extends Session {
       this.pendingRequestId = requestId;
       this._joinerName = m.payload?.name || 'Receiver';
       this.emit('onJoinRequest', { name: this._joinerName, requestId });
+      this._prewarm(); // prepare the connection while the sender decides
+      
     } else if (m.type === 'join-cancelled') {
       if (m.payload?.requestId && this.pendingRequestId && m.payload.requestId !== this.pendingRequestId) return;
       this.pendingRequestId = null;
@@ -549,7 +624,7 @@ export class Sender extends Session {
     // messages, less overhead). Falls back to 64 KB when the browser doesn't report it.
     const negotiated = Number(this.pc?.sctp?.maxMessageSize) || DEFAULT_CHUNK;
     const chunk = Math.min(MAX_CHUNK, Math.max(MIN_CHUNK, negotiated));
-    const readBlock = chunk * 8;
+    const readBlock = chunk * 8; // read up to 2 MB per file slice, then stream it in chunks
     let totalSent = 0;
     const totalSize = this.files.reduce((n, f) => n + f.size, 0) || 1;
     let lastEmit = 0;
@@ -568,9 +643,9 @@ export class Sender extends Session {
         const block = await file.blob.slice(off, blockEnd).arrayBuffer();
         for (let p = 0; p < block.byteLength; p += chunk) {
           if (this.stopped) throw new Error('Cancelled.');
-          await this.waitDrain();
+          if (dc.bufferedAmount >= HIGH_WATER) await this.waitDrain();
           const view = new Uint8Array(block, p, Math.min(chunk, block.byteLength - p));
-          dc.send(view);
+          await this.sendChunk(view);
           sent += view.byteLength; totalSent += view.byteLength;
           tick(file, sent);
         }
