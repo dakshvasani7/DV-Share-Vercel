@@ -121,8 +121,10 @@ function loadScriptOnce(src, ready) {
   return loadScriptOnce._cache[src];
 }
 
-const CHUNK = 64 * 1024;
-const HIGH_WATER = 8 * 1024 * 1024;
+const MAX_CHUNK = 256 * 1024;      // upper bound for DataChannel messages (browsers negotiate max-message-size)
+const MIN_CHUNK = 16 * 1024;
+const DEFAULT_CHUNK = 64 * 1024;
+const HIGH_WATER = 16 * 1024 * 1024; // send buffer budget — keeps the pipe full on fast links
 const ENCRYPTED_API = new Set(['offer', 'answer', 'ice']);
 const ENCRYPTED_ALL = new Set(['offer', 'answer', 'ice', 'join-request', 'join-accepted', 'join-rejected', 'join-cancelled', 'bye']);
 
@@ -134,6 +136,7 @@ class ApiTransport {
   async send({ type, payload }) {
     await api('/api/signal', { method: 'POST', body: JSON.stringify({ code: this.s.code, token: this.s.token, msg: { type, payload } }) });
   }
+  // (extra fields like join-request verifier are only used on the MQTT transport)
   async createRoom(pinHash) {
     const res = await api('/api/room', { method: 'POST', body: JSON.stringify({ action: 'create', code: this.s.code, pinHash, name: this.s.name }) });
     this.s.token = res.token;
@@ -194,35 +197,39 @@ class MqttTransport {
       let client = null;
       try {
         client = M.connect(url, {
-          clientId: `db-${randomHex(6)}`, clean: true, reconnectPeriod: 2000,
-          connectTimeout: 6000, keepalive: 30,
+          clientId: `db-${randomHex(6)}`, clean: true, reconnectPeriod: 1500,
+          connectTimeout: 5000, keepalive: 30,
         });
         client.on('error', () => {}); // reconnectPeriod handles drops; connect() below times out on its own
         await new Promise((resolve, reject) => {
-          const timer = setTimeout(() => reject(new Error('broker timeout')), 7000);
+          const timer = setTimeout(() => reject(new Error('broker timeout')), 6000);
           client.once('connect', () => { clearTimeout(timer); resolve(); });
           client.once('error', (e) => { clearTimeout(timer); reject(e); });
         });
         await new Promise((resolve, reject) => {
-          const timer = setTimeout(() => reject(new Error('subscribe timeout')), 6000);
-          client.subscribe(this.topic, { qos: 1 }, (err) => { clearTimeout(timer); err ? reject(err) : resolve(); });
+          const timer = setTimeout(() => reject(new Error('subscribe timeout')), 5000);
+          client.subscribe(this.topic, { qos: 0 }, (err) => { clearTimeout(timer); err ? reject(err) : resolve(); });
         });
         this.client = client;
+        this._chain = Promise.resolve();
         client.on('message', (_t, buf) => {
           let env; try { env = JSON.parse(buf.toString()); } catch { return; }
           if (!env || env.from === this.roleKey || !env.type) return;
-          this.s._deliver(env, null).catch(() => {});
+          // Process signals strictly in arrival order (join-accepted → offer → ICE → answer).
+          this._chain = this._chain.then(() => this.s._deliver(env, null)).catch(() => {});
         });
         return;
       } catch (e) { lastErr = e; try { client?.end(true); } catch {} }
     }
     throw lastErr || new Error('No signaling relay reachable');
   }
-  async send({ type, payload }) {
+  async send({ type, payload, ...extra }) {
     if (!this.client?.connected) throw new Error('Signaling relay not connected');
-    const msg = JSON.stringify({ from: this.roleKey, type, payload, ts: Date.now() });
+    const msg = JSON.stringify({ from: this.roleKey, type, payload, ...extra, ts: Date.now() });
+    // QoS 0 on purpose: the WebSocket/TCP layer already guarantees ordered delivery,
+    // so skipping the PUBACK round-trip makes offer/answer/ICE arrive noticeably faster.
     await new Promise((resolve, reject) => {
-      this.client.publish(this.topic, msg, { qos: 1 }, (err) => (err ? reject(err) : resolve()));
+      this.client.publish(this.topic, msg, { qos: 0 }, (err) => (err ? reject(err) : resolve()));
     });
   }
   disconnect() { try { this.client?.end(true); } catch {} this.client = null; }
@@ -238,9 +245,12 @@ class Session {
     this.since = 0; this.polling = false; this.stopped = false;
     this.peerName = null; this.connectTimer = null; this.pending = false;
     this.finished = false; this._wake = null; this._keyPromise = null;
+    this._pinHashPromise = null;
+    this._pendingIce = [];
     this.offerSent = false;
   }
   emit(method, ...args) { try { this.cb[method]?.(...args); } catch { /* UI gone */ } }
+  _pinHash() { return this._pinHashPromise ||= hashPin(this.code, this.pin); }
 
   // -- payload encryption --
   async _key() {
@@ -283,23 +293,60 @@ class Session {
     return JSON.parse(new TextDecoder().decode(pt));
   }
 
-  async sendSignal(type, payload) {
+  async sendSignal(type, payload, extra) {
+    this._sentLog = this._sentLog || {};
+    this._sentLog[type] = (this._sentLog[type] || 0) + 1;
     const enc = await this.encryptPayload(payload);
-    await this.transport.send({ type, payload: enc });
+    await this.transport.send({ type, payload: enc, ...extra });
   }
   async _deliver(env, snap) {
     let payload = env.payload;
     if (this.transport.decryptTypes.has(env.type)) {
       try { payload = await this.decryptPayload(payload); }
-      catch { return; } // wrong PIN / garbage / stale — drop silently
+      catch {
+        this._recvLog = this._recvLog || {};
+        const k = env.type + '!';
+        this._recvLog[k] = (this._recvLog[k] || 0) + 1;
+        // A join-request that fails to decrypt with the room key was almost certainly
+        // sent with a wrong PIN. The sender answers with a plaintext "wrong PIN" notice
+        // (contains no secrets) so the receiver gets instant feedback instead of waiting.
+        if (env.type === 'join-request' && this.transportKind === 'mqtt' && env.verifier) {
+          const mine = await this._pinHash();
+          if (env.verifier !== mine) {
+            await this.transport.send({ type: 'join-denied', payload: { requestId: env.requestId, reason: 'wrong-pin' } }).catch(() => {});
+          }
+        }
+        return; // wrong PIN / garbage / stale — drop silently
+      }
     }
+    this._recvLog = this._recvLog || {};
+    this._recvLog[env.type] = (this._recvLog[env.type] || 0) + 1;
     await this.onSignal({ type: env.type, payload }, snap);
+  }
+
+  // Remote ICE candidates can arrive before setRemoteDescription() has run (especially over
+  // the fast MQTT relay). Those used to be dropped silently, leaving WebRTC stuck in
+  // "connecting" — buffer them and flush right after the remote description is applied.
+  async addRemoteIce(candidate) {
+    if (!candidate) return;
+    const pc = this.pc;
+    // No PC yet (offer/answer still being set up) or no remote description yet → queue it.
+    if (pc && pc.remoteDescription?.type) await pc.addIceCandidate(candidate).catch(() => {});
+    else this._pendingIce.push(candidate);
+  }
+  async flushIce() {
+    const pc = this.pc;
+    if (!pc || !this._pendingIce.length) return;
+    const queued = this._pendingIce.splice(0);
+    for (const c of queued) await pc.addIceCandidate(c).catch(() => {});
   }
 
   async setupPC(relay = false) {
     try { this.dc?.close(); } catch {}
     try { this.pc?.close(); } catch {}
     this.dc = null;
+    // NOTE: _pendingIce is intentionally NOT cleared here — ICE candidates that raced in
+    // while this new peer connection was being built must survive and be flushed later.
     const servers = await getIceServers();
     const turnOnly = servers.filter((s) => String(s.urls).startsWith('turn'));
     this.pc = new RTCPeerConnection({
@@ -335,7 +382,8 @@ class Session {
 
   wireChannel(dc) {
     this.dc = dc;
-    dc.bufferedAmountLowThreshold = 2 * 1024 * 1024;
+    dc.binaryType = 'arraybuffer';           // skip Blob wrapping on receive — faster chunks
+    dc.bufferedAmountLowThreshold = HIGH_WATER / 2;
     clearTimeout(this.connectTimer);
     dc.onopen = () => { this._acquireWake(); this._onChannelOpen(); };
     dc.onclose = () => {
@@ -347,12 +395,18 @@ class Session {
   _onChannelOpen() { this.emit('onConnected', this.peerName); }
 
   async waitDrain() {
-    if (!this.dc || this.dc.bufferedAmount < HIGH_WATER) return;
+    const dc = this.dc;
+    if (!dc || dc.bufferedAmount < HIGH_WATER) return;
     await new Promise((resolve) => {
       const done = () => { cleanup(); resolve(); };
-      const cleanup = () => { clearTimeout(t); this.dc.removeEventListener('bufferedamountlow', done); };
-      const t = setTimeout(done, 5000);
-      this.dc.addEventListener('bufferedamountlow', done);
+      const cleanup = () => {
+        clearTimeout(t);
+        dc.removeEventListener('bufferedamountlow', done);
+        dc.removeEventListener('close', done);
+      };
+      const t = setTimeout(done, 10000);
+      dc.addEventListener('bufferedamountlow', done);
+      dc.addEventListener('close', done);
     });
   }
 
@@ -385,9 +439,9 @@ export class Sender extends Session {
     if (this.transportKind === 'mqtt') {
       try { await this.transport.connect(); }
       catch (e) {
-        this.emit('onStatus', 'Signaling relay unreachable — switching to server handshake…');
-        this.transport = new ApiTransport(this);
-        this.transportKind = 'api';
+        // Never silently switch transports here: if the sender is on one transport and the
+        // receiver lands on another, the receiver would be told "Room not found".
+        throw new Error('Could not reach the encrypted relay. Check both devices’ internet connection and try again.');
       }
     }
     if (this.transportKind === 'mqtt') {
@@ -426,6 +480,7 @@ export class Sender extends Session {
     if (this.transportKind === 'mqtt') {
       this.pendingRequestId = null;
       if (accept) this.acceptedRequestId = requestId;
+      else this.rejectedRequestId = requestId;
       await this.sendSignal(accept ? 'join-accepted' : 'join-rejected', { requestId, peerName: this.name, hostName: this.name });
       // Our own accept message is filtered out by the MQTT transport (from === us),
       // so kick off the offer right here instead of waiting to receive it back.
@@ -455,7 +510,11 @@ export class Sender extends Session {
       const requestId = m.payload?.requestId;
       if (this.transportKind === 'mqtt') {
         if (requestId && requestId === this.acceptedRequestId) { // receiver missed our accept — resend
-          await this.sendSignal('join-accepted', { requestId, hostName: this.name }).catch(() => {});
+          await this.sendSignal('join-accepted', { requestId, peerName: this.name, hostName: this.name }).catch(() => {});
+          return;
+        }
+        if (requestId && requestId === this.rejectedRequestId) { // receiver missed our reject — resend
+          await this.sendSignal('join-rejected', { requestId, peerName: this.name, hostName: this.name }).catch(() => {});
           return;
         }
         if (requestId && requestId === this.pendingRequestId) return; // retransmit duplicate
@@ -473,8 +532,9 @@ export class Sender extends Session {
       if (!this.offerSent) await this.startOffer(m.payload?.peerName);
     } else if (m.type === 'answer' && this.pc) {
       await this.pc.setRemoteDescription(m.payload).catch(() => {});
-    } else if (m.type === 'ice' && this.pc) {
-      await this.pc.addIceCandidate(m.payload).catch(() => {});
+      await this.flushIce();
+    } else if (m.type === 'ice') {
+      await this.addRemoteIce(m.payload);
     }
   }
   _onChannelOpen() {
@@ -485,20 +545,38 @@ export class Sender extends Session {
   }
   async sendFiles() {
     const dc = this.dc;
+    // Use the largest message size both browsers negotiated (often 256 KB — fewer
+    // messages, less overhead). Falls back to 64 KB when the browser doesn't report it.
+    const negotiated = Number(this.pc?.sctp?.maxMessageSize) || DEFAULT_CHUNK;
+    const chunk = Math.min(MAX_CHUNK, Math.max(MIN_CHUNK, negotiated));
+    const readBlock = chunk * 8;
     let totalSent = 0;
     const totalSize = this.files.reduce((n, f) => n + f.size, 0) || 1;
+    let lastEmit = 0;
+    const tick = (file, sent, force = false) => {
+      const now = Date.now();
+      if (!force && now - lastEmit < 80) return;
+      lastEmit = now;
+      this.emit('onProgress', { id: file.id, name: file.name, fileSent: sent, fileSize: file.size, totalSent, totalSize, now });
+    };
     for (const file of this.files) {
       if (this.stopped) throw new Error('Cancelled.');
       dc.send(JSON.stringify({ t: 'meta', id: file.id, name: file.name, size: file.size, type: file.type || 'application/octet-stream', text: Boolean(file.text) }));
       let sent = 0;
-      for (let off = 0; off < file.size; off += CHUNK) {
-        if (this.stopped) throw new Error('Cancelled.');
-        await this.waitDrain();
-        const buf = await file.blob.slice(off, off + CHUNK).arrayBuffer();
-        dc.send(buf);
-        sent += buf.byteLength; totalSent += buf.byteLength;
-        this.emit('onProgress', { id: file.id, name: file.name, fileSent: sent, fileSize: file.size, totalSent, totalSize, now: Date.now() });
+      for (let off = 0; off < file.size; ) {
+        const blockEnd = Math.min(file.size, off + readBlock);
+        const block = await file.blob.slice(off, blockEnd).arrayBuffer();
+        for (let p = 0; p < block.byteLength; p += chunk) {
+          if (this.stopped) throw new Error('Cancelled.');
+          await this.waitDrain();
+          const view = new Uint8Array(block, p, Math.min(chunk, block.byteLength - p));
+          dc.send(view);
+          sent += view.byteLength; totalSent += view.byteLength;
+          tick(file, sent);
+        }
+        off = blockEnd;
       }
+      tick(file, sent, true);
       dc.send(JSON.stringify({ t: 'file-end', id: file.id }));
     }
     dc.send(JSON.stringify({ t: 'done' }));
@@ -519,23 +597,28 @@ export class Receiver extends Session {
   }
   _clearRetransmit() { if (this._retransmit) { clearInterval(this._retransmit); this._retransmit = null; } }
   stop() { super.stop(); this._clearRetransmit(); if (this._pendingTimer) { clearTimeout(this._pendingTimer); this._pendingTimer = null; } }
+  // The sender owns relay retries: when its direct route fails it re-offers relay-only.
+  // On the receiver a failed direct attempt is therefore non-fatal — show progress and wait.
+  _onPcFailed() {
+    if (this.dc?.readyState === 'open' || this.stopped || this.finished) return;
+    this.emit('onStatus', 'Direct route blocked — switching to the relay route…');
+  }
 
   async start() {
     getIceServers();
     if (this.transportKind === 'mqtt') {
       try { await this.transport.connect(); }
       catch (e) {
-        this.emit('onStatus', 'Signaling relay unreachable — switching to server handshake…');
-        this.transport = new ApiTransport(this);
-        this.transportKind = 'api';
+        throw new Error('Could not reach the encrypted relay. Check your internet connection and try again.');
       }
     }
     if (this.transportKind === 'mqtt') {
       this.pending = true;
       this.requestId = randomHex(6);
       this.emit('onRequested', null);
-      await this._sendJoinRequest();
-      this._retransmit = setInterval(() => { if (this.pending && !this.stopped) this._sendJoinRequest().catch(() => {}); }, 5000);
+      await this._sendJoinRequest().catch(() => {});
+      // 2.5s retransmit: if the sender's screen was still opening, they catch the request fast.
+      this._retransmit = setInterval(() => { if (this.pending && !this.stopped) this._sendJoinRequest().catch(() => {}); }, 2500);
       this._pendingTimer = setTimeout(() => {
         if (this.pending && !this.stopped) {
           this.emit('onError', new Error('No answer from the sender. Double-check the code and PIN, and keep the sender’s beam screen open.'));
@@ -555,7 +638,14 @@ export class Receiver extends Session {
     return res;
   }
   async _sendJoinRequest() {
-    await this.sendSignal('join-request', { name: this.name, requestId: this.requestId });
+    // `verifier` travels in the clear next to the encrypted payload so a sender whose
+    // PIN differs can answer "wrong PIN" immediately (the verifier is just the same
+    // salted PIN hash the server path already uses — it contains no PIN or file data).
+    await this.sendSignal(
+      'join-request',
+      { name: this.name, requestId: this.requestId },
+      this.transportKind === 'mqtt' ? { requestId: this.requestId, verifier: await this._pinHash() } : undefined,
+    );
   }
   async cancelRequest() {
     this._clearRetransmit();
@@ -589,6 +679,16 @@ export class Receiver extends Session {
     // Ignore stale decisions from earlier requests in this room's backlog.
     if (this.pending && (m.type === 'join-accepted' || m.type === 'join-rejected')
         && m.payload?.requestId && this.requestId && m.payload.requestId !== this.requestId) return;
+    if (this.pending && m.type === 'join-denied') {
+      if (m.payload?.requestId && this.requestId && m.payload.requestId !== this.requestId) return;
+      this._clearRetransmit();
+      if (this._pendingTimer) { clearTimeout(this._pendingTimer); this._pendingTimer = null; }
+      this.pending = false;
+      this.rejectedOut = true;
+      this.stop();
+      this.emit('onError', new Error('Wrong PIN. Check the PIN shown on the sender’s screen, then tap Continue to try again.'));
+      return;
+    }
     if (this.pending && m.type === 'join-accepted') {
       this._clearRetransmit();
       if (this._pendingTimer) { clearTimeout(this._pendingTimer); this._pendingTimer = null; }
@@ -617,24 +717,34 @@ export class Receiver extends Session {
       await this.setupPC(this.offerCount > 1); // second offer ⇒ sender is relaying; mirror with relay-only
       this.pc.ondatachannel = (e) => this.wireChannel(e.channel);
       await this.pc.setRemoteDescription(m.payload);
+      await this.flushIce();
       const answer = await this.pc.createAnswer();
       await this.pc.setLocalDescription(answer);
       await this.sendSignal('answer', this.pc.localDescription.toJSON());
       this.armConnectTimeout(40000);
-    } else if (m.type === 'ice' && this.pc) {
-      await this.pc.addIceCandidate(m.payload).catch(() => {});
+    } else if (m.type === 'ice') {
+      await this.addRemoteIce(m.payload);
     }
   }
   _onChannelOpen() { this.emit('onConnected', this.peerName); }
   wireChannel(dc) {
     super.wireChannel(dc);
+    let lastEmit = 0;
+    const tick = (id, f, force = false) => {
+      const now = Date.now();
+      if (!force && now - lastEmit < 80) return;
+      lastEmit = now;
+      this.emit('onProgress', { id, name: f.name, fileSent: f.received, fileSize: f.size, totalSent: this.totalReceived, totalSize: this.knownTotal, now });
+    };
     dc.onmessage = async (e) => {
       if (typeof e.data === 'string') {
         let msg; try { msg = JSON.parse(e.data); } catch { return; }
         if (msg.t === 'meta') {
-          this.incoming.set(msg.id, { name: msg.name, size: msg.size, type: msg.type, text: msg.text, parts: [], received: 0 });
+          const f = { name: msg.name, size: msg.size, type: msg.type, text: msg.text, parts: [], received: 0 };
+          this.incoming.set(msg.id, f);
           this.knownTotal += msg.size;
-          this.emit('onProgress', { id: msg.id, name: msg.name, fileSent: 0, fileSize: msg.size, totalSent: this.totalReceived, totalSize: this.knownTotal, now: Date.now() });
+          lastEmit = Date.now();
+          this.emit('onProgress', { id: msg.id, name: msg.name, fileSent: 0, fileSize: msg.size, totalSent: this.totalReceived, totalSize: this.knownTotal, now: lastEmit });
         } else if (msg.t === 'file-end') {
           const f = this.incoming.get(msg.id);
           if (!f) return;
@@ -651,9 +761,9 @@ export class Receiver extends Session {
       }
       const first = this.incoming.entries().next().value;
       if (!first) return;
-      const [, f] = first;
+      const [id, f] = first;
       f.parts.push(e.data); f.received += e.data.byteLength; this.totalReceived += e.data.byteLength;
-      this.emit('onProgress', { id: first[0], name: f.name, fileSent: f.received, fileSize: f.size, totalSent: this.totalReceived, totalSize: this.knownTotal, now: Date.now() });
+      tick(id, f);
     };
   }
 }

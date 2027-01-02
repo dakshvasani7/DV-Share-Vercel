@@ -1,6 +1,7 @@
-/* DropBeam service worker (v2): navigations network-first; static assets
-   stale-while-revalidate for instant repeat loads. Never caches /api. */
-const CACHE = 'dropbeam-v2';
+/* DropBeam service worker (v3): network-first for pages AND assets, cache only as an
+   offline fallback. Network-first means a phone and a PC always run the same freshly
+   deployed app version (no stale-JS transport mismatches). Never caches /api. */
+const CACHE = 'dropbeam-v3';
 const SHELL = ['/', '/index.html', '/css/styles.css', '/config.js', '/manifest.webmanifest', '/favicon.svg',
   '/icons/icon-192.png', '/icons/icon-512.png'];
 
@@ -13,30 +14,20 @@ self.addEventListener('activate', (e) => {
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.pathname.startsWith('/api/')) return;
-
-  if (e.request.mode === 'navigate') {
-    e.respondWith(
-      fetch(e.request).then((res) => {
-        const copy = res.clone();
-        caches.open(CACHE).then((c) => c.put('/index.html', copy));
-        return res;
-      }).catch(() => caches.match('/index.html'))
-    );
-    return;
-  }
+  if (url.origin !== location.origin) return; // fonts / third-party — let the browser handle them
 
   const isStatic = ['style', 'script', 'image', 'font'].includes(e.request.destination)
     || /\/(css|js|vendor|icons)\//.test(url.pathname);
-  if (isStatic) {
+  if (e.request.mode === 'navigate' || isStatic) {
+    const cacheKey = e.request.mode === 'navigate' ? '/index.html' : e.request;
     e.respondWith(
-      caches.match(e.request, { ignoreSearch: true }).then((cached) => {
-        const fresh = fetch(e.request).then((res) => {
+      fetch(e.request, { cache: 'no-cache' }).then((res) => {
+        if (res && res.ok) {
           const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put(e.request, copy));
-          return res;
-        }).catch(() => cached);
-        return cached || fresh;
-      })
+          caches.open(CACHE).then((c) => c.put(cacheKey, copy)).catch(() => {});
+        }
+        return res;
+      }).catch(() => caches.match(cacheKey, { ignoreSearch: true }).then((hit) => hit || Response.error()))
     );
   }
 });

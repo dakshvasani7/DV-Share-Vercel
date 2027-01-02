@@ -8,7 +8,8 @@ Send files with a **QR code + 6-character code + 4-digit PIN**. Files stream
 - 📱 **Android APK** → built by **GitHub Actions** (below) — plus it's a PWA you can install today
 - 🔒 **PIN + permission** → receiver enters the 4-digit PIN, then the **sender must Accept** the join request (Reject sends them away). Wrong PINs are rejected and rate-limited; optional browser notifications ping the sender.
 - 📷 **QR pairing** → sender shows a QR; receiver scans it with the camera or types the code
-- ⚡ **Fast** → long-poll signaling (near-zero handshake latency), 64 KB chunks with backpressure, lazy-loaded QR libraries, stale-while-revalidate service worker
+- ⚡ **Fast & reliable** → encrypted MQTT relay by default (no shared server state, connects in seconds), QoS 0 signaling, adaptive **up to 256 KB** DataChannel chunks with a 16 MB send buffer, buffered ICE candidates, lazy-loaded QR libraries, network-first service worker, Wake Lock while transferring
+- 🌙 **Dark theme** → deep-night glass UI with neon lime + electric indigo accents
 
 ---
 
@@ -29,6 +30,11 @@ In LAN mode the QR encodes the LAN URL automatically, so scanning it with the ph
 works (note: phone cameras need a secure context — on plain `http://192.168…` some browsers block
 the camera; just type the 6-char code + PIN instead, everything else works).
 
+Signaling uses the encrypted relay by default here too (both devices just need internet; the files
+still go directly over your LAN). To use the local server for signaling instead — e.g. fully offline
+on your Wi-Fi — open `http://localhost:8080/?transport=api` and share that link (`?transport=api` is
+saved in localStorage and carried in the QR/invite link, so the other device matches automatically).
+
 ## Deploy to Vercel (the website)
 
 1. Push this `dropbeam/` folder to a **new GitHub repo** (e.g. `dropbeam`).
@@ -37,12 +43,13 @@ the camera; just type the 6-char code + PIN instead, everything else works).
    `/api` signaling functions. *(CLI alternative: `npm i -g vercel && vercel --prod`)*
 3. Your site is live at `https://dropbeam-xxxx.vercel.app`. Bookmark it / **Get the app** to install the PWA.
 
-**Signaling storage:** the app auto-picks its handshake transport (see *How a beam works*).
-On a public deployment with default (in-memory) storage it uses the encrypted MQTT relay,
-so it just works with zero config. For the private server-relay path, add a free Redis store once:
-Vercel dashboard → your project → **Storage → Create → Redis (Upstash)** → it injects
-`KV_REST_API_URL` / `KV_REST_API_TOKEN`, which the app picks up automatically
-(`UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` also work). Check `/api/health` → `"store": "upstash"`.
+**Signaling transport:** the app uses the **encrypted MQTT relay by default everywhere** — it needs
+zero server state, so it just works on Vercel's default (in-memory) deployment, in the APK with no
+config, and across networks. The invite link/QR always carries `transport=…` so both devices match.
+If you add a free Upstash Redis store (Vercel dashboard → your project → **Storage → Create →
+Redis (Upstash)** → injects `KV_REST_API_URL` / `KV_REST_API_TOKEN`; `UPSTASH_REDIS_REST_*` also work),
+the app automatically prefers the private API transport instead (`/api/health` → `"store": "upstash"`).
+You can always force a transport with `?transport=mqtt` or `?transport=api` in the URL.
 
 **TURN (for strict NAT / mobile-data pairs):** built-in STUN + a best-effort public TURN are included,
 and if the direct route fails the sender automatically retries via relay-only TURN.
@@ -59,13 +66,14 @@ This repo includes a full **Capacitor Android project**, so the APK builds in th
 3. When it finishes (~3–5 min), download the **`dropbeam-debug-apk`** artifact → unzip → install
    `app-debug.apk` on your phone (allow “install from unknown sources” when prompted).
 
-**Before building the APK**, point the app at your deployed website so signaling + invite
-QR links work inside the APK — edit [`public/config.js`](public/config.js):
+**No config is needed for the APK:** signaling defaults to the encrypted MQTT relay, so the
+installed app connects with zero setup. Set your deployed URL only if you want QR invite links to
+open the website (or if you force the API transport) — edit [`public/config.js`](public/config.js):
 
 ```js
 window.DROPBEAM_CONFIG = {
-  API_BASE: 'https://your-dropbeam.vercel.app',   // your Vercel URL
-  SITE_URL: 'https://your-dropbeam.vercel.app',
+  API_BASE: 'https://your-dropbeam.vercel.app',   // only needed for API transport
+  SITE_URL: 'https://your-dropbeam.vercel.app',   // makes QR invite links open the website
 };
 ```
 
@@ -97,24 +105,36 @@ Sender (PC/phone)                Server (Vercel /api)              Receiver (pho
 **🔐 Security (defense in depth):**
 1. **Files** travel over the WebRTC DataChannel — DTLS-encrypted, device-to-device. No server ever touches them.
 2. **Signaling payloads** (offer/answer/ICE, and in MQTT mode also join requests/decisions) are **AES-GCM encrypted**
-   with a PBKDF2 key derived from the room code + PIN — wrong PIN = undecryptable garbage, silently dropped.
-   (Non-secure LAN contexts use an authenticated XOR-stream fallback derived from the same secret.)
+   with a PBKDF2 key derived from the room code + PIN — wrong PIN = undecryptable payloads, dropped
+   instantly. The relay sender answers a mismatched PIN with a plaintext "wrong PIN" notice (it carries
+   only the bit of PIN-hash verification already exposed by the server path), so the receiver gets
+   immediate feedback instead of waiting. (Non-secure LAN contexts use an authenticated XOR-stream fallback.)
 3. **Sender permission**: even with the right PIN, nothing connects until the sender taps Accept.
 
-**Connection strategy (why it connects now):** transport auto-pick — Redis-backed API if configured;
-local/LAN self-hosted API when served from localhost/private IPs (works offline on your Wi-Fi);
-otherwise the encrypted MQTT relay (no shared server state, so Vercel's scaled instances can't split the room).
-ICE gathers STUN + TURN candidates; if the direct route fails within ~20s, the sender automatically
-re-offers relay-only via TURN. A screen Wake Lock keeps phones awake during transfers.
+**Why it connects now (and no more "Room not found"):**
+- **One transport everywhere:** the encrypted MQTT relay is the default on every host, so the
+  sender's room and the receiver's join can never land on different servers/transports. The invite
+  link/QR always includes `transport=…`, and opening it jumps straight to the PIN pad.
+- **No silent transport switching:** if the relay is unreachable the app says so instead of falling
+  back to an API server that can't know about the room.
+- **Buffered ICE candidates:** candidates that arrive before the offer/answer is applied are queued
+  and flushed (fast relays used to cause dropped candidates and stuck "connecting").
+- **Relay fallback:** STUN + TURN candidates are gathered; if the direct route fails within ~20s the
+  sender automatically re-offers relay-only via TURN. A screen Wake Lock keeps phones awake.
+- **Fresh app on every device:** the service worker is network-first, so a PC and phone can't run
+  mismatched old/new versions of the protocol.
 - Files are held in receiver RAM while assembling (fine for typical photos/videos/docs;
   very large multi-GB files are better on PC browsers).
 
 ## Good to know / limits
 
 - **1-to-1 per beam:** one sender → one receiver (create a new beam per device). Perfect for personal use.
-- **NAT:** with public STUN servers most home/mobile connections link directly. If a network
-  (office/school/hotel) blocks it, use the **same Wi-Fi** or a **phone hotspot** — or add a TURN
-  server in `ICE_SERVERS` in [`public/js/beam.js`](public/js/beam.js).
+- **NAT:** with public STUN/TURN servers most home/mobile connections link directly (and fall back to
+  TURN automatically). If a strict network still blocks it, use the **same Wi-Fi** or a **phone
+  hotspot**. For a dependable TURN of your own, set `TURN_URLS` (+ `TURN_USERNAME`/`TURN_CREDENTIAL`)
+  or `METERED_DOMAIN` + `METERED_API_KEY` on Vercel — see *Deploy to Vercel*.
+- **Relay privacy:** the public MQTT brokers only ever see encrypted signaling envelopes (AES-GCM with
+  a key derived from code + PIN) — never files, never plaintext names or ICE credentials.
 - **Camera:** QR scanning needs HTTPS (Vercel) or localhost. On LAN `http://`, type the code instead.
 
 ## Project layout

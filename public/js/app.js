@@ -26,25 +26,25 @@ for (const el of [els.senderName, els.receiverName]) {
 }
 const siteBase = () => (window.DROPBEAM_CONFIG?.SITE_URL || '').replace(/\/$/, '')
   || (/^https?:$/.test(location.protocol) ? location.origin : '');
-let senderTransportKind = 'api';
+let senderTransportKind = 'mqtt';
 let linkTransport = null;
-const inviteLink = (code) => `${siteBase()}/#join=${code}${senderTransportKind === 'mqtt' ? '&transport=mqtt' : ''}`;
+// The invite link/QR always carries the transport the sender actually used, so the
+// receiver can never end up on a different signaling path ("Room not found").
+const inviteLink = (code) => `${siteBase()}/#join=${code}&transport=${senderTransportKind}`;
 
-// Transport auto-pick: forced (?transport= / localStorage) wins; then health decides —
-// Redis-backed API is best, localhost/LAN self-hosted API works offline, but a public
-// deployment with in-memory signaling (Vercel default) can split across instances,
-// so there we use the encrypted MQTT relay (zero shared state) instead.
+// Transport auto-pick: forced (?transport= / localStorage) wins, then the invite link.
+// Otherwise the encrypted MQTT relay is the default EVERYWHERE — it needs no shared
+// server state, so it works on Vercel's default in-memory deployment, in the APK with
+// zero config, and across networks. Redis-backed deployments can opt into the API
+// transport automatically (?transport=api works on any self-hosted/LAN server too).
 const healthPromise = health();
 async function pickTransportKind() {
   const forced = new URLSearchParams(location.search).get('transport') || localStorage.getItem('dropbeam:transport');
   if (forced === 'mqtt' || forced === 'api') return forced;
   if (linkTransport) return linkTransport;
   const h = await healthPromise;
-  if (!h?.ok) return 'mqtt';
-  if (h.store === 'upstash') return 'api';
-  const host = location.hostname;
-  const isLocal = host === 'localhost' || host === '::1' || host.startsWith('127.') || host.endsWith('.local') || /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host);
-  return isLocal ? 'api' : 'mqtt';
+  if (h?.ok && h.store === 'upstash') return 'api';
+  return 'mqtt';
 }
 
 function toast(msg, kind = '') {
@@ -68,7 +68,7 @@ function showTab(send) {
   $('viewSend').hidden = !send; $('viewReceive').hidden = send;
   $('tabSend').classList.toggle('active', send); $('tabReceive').classList.toggle('active', !send);
 }
-$('tabSend').onclick = () => showTab(true);
+$('tabSend').onclick = () => { linkTransport = null; showTab(true); };
 $('tabReceive').onclick = () => showTab(false);
 
 // ---------- send queue ----------
@@ -492,10 +492,12 @@ function checkJoinLink() {
   const m = location.hash.match(/join=([A-Z0-9]{6})/i) || location.search.match(/join=([A-Z0-9]{6})/i);
   const shareUrl = new URLSearchParams(location.search).get('url');
   if (m) {
+    const code = m[1].toUpperCase();
     showTab(false);
-    els.joinCode.value = m[1].toUpperCase();
-    toast('Beam code loaded — tap Continue and enter the PIN');
+    els.joinCode.value = code;
     history.replaceState(null, '', location.pathname);
+    toast('Beam found — enter the PIN to connect');
+    joinBeam(code); // jump straight to the PIN pad — one less tap
   } else if (shareUrl) {
     showTab(true);
     els.textInput.value = shareUrl;
@@ -505,9 +507,12 @@ function checkJoinLink() {
 checkJoinLink();
 
 // ---------- server health + install + SW ----------
-healthPromise.then((h) => {
-  if (h.ok) { els.serverDot.classList.add('on'); els.serverText.textContent = `Online · ${h.store === 'upstash' ? 'Redis' : 'memory'} signaling`; }
-  else els.serverText.textContent = 'Server unreachable';
+healthPromise.then(async () => {
+  els.serverDot.classList.add('on');
+  try {
+    const kind = await pickTransportKind();
+    els.serverText.textContent = kind === 'mqtt' ? 'Encrypted relay ready' : 'Server signaling ready';
+  } catch { els.serverText.textContent = 'Offline'; }
 });
 let installPrompt = null;
 addEventListener('beforeinstallprompt', (e) => {
